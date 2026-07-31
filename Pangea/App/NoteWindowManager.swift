@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan Gehring
+//
+// This file is part of Pangea. See the LICENSE file for details.
+
+import AppKit
+import SwiftData
+import SwiftUI
+
+/// Owns the lifecycle of every note window: creating, restoring, positioning,
+/// persisting frames, group visibility and deleting.
+@MainActor
+final class NoteWindowManager: NSObject, NSWindowDelegate {
+    private let modelContainer: ModelContainer
+    private let modelContext: ModelContext
+    private let appearanceSettings: AppearanceSettings
+    private let aiSettings: AISettings
+    private let miroExport: MiroExportService
+    private let googleDocs: GoogleDocService
+    private var windows: [UUID: NoteWindow] = [:]
+    private var notes: [UUID: Note] = [:]
+    private var controllers: [UUID: RichTextController] = [:]
+
+    /// Hook invoked when a note's text changes (wired to the embedding service).
+    var onNoteContentChanged: ((Note) -> Void)?
+    /// Hook invoked to open the KI research assistant for a note.
+    var onOpenAssistant: ((Note, RichTextController) -> Void)?
+    /// Hook invoked to open the KI research assistant for a whiteboard, passing a
+    /// diagram-text context provider and an insert-as-node handler.
+    var onOpenWhiteboardAssistant: ((Note, @escaping () -> String, @escaping (String) -> Void) -> Void)?
+
+    init(modelContainer: ModelContainer, appearanceSettings: AppearanceSettings, aiSettings: AISettings, miroExport: MiroExportService, googleDocs: GoogleDocService) {
+        self.modelContainer = modelContainer
+        self.modelContext = modelContainer.mainContext
+        self.appearanceSettings = appearanceSettings
+        self.aiSettings = aiSettings
+        self.miroExport = miroExport
+        self.googleDocs = googleDocs
+        super.init()
+    }
+
+    // MARK: - Restore
+
+    /// Opens a window for every persisted note. Call once at launch.
+    func restoreAllNotes() {
+        let descriptor = FetchDescriptor<Note>(sortBy: [SortDescriptor(\.createdAt)])
+        let stored = (try? modelContext.fetch(descriptor)) ?? []
+        for note in stored {
+            openWindow(for: note)
+        }
+    }
+
+    // MARK: - Create
+
+    /// Creates a new note near the screen centre (cascaded) and shows it.
+    @discardableResult
+    func createNote() -> Note {
+        createNote(content: "")
+    }
+
+    /// Creates a new note with the given content (e.g. from an AI answer) and shows it.
+    @discardableResult
+    func createNote(content: String) -> Note {
+        let frame = cascadedFrame()
+        let note = Note(
+            content: content,
+            positionX: frame.origin.x,
+            positionY: frame.origin.y,
+            width: frame.width,
+            height: frame.height
+        )
+        modelContext.insert(note)
+        try? modelContext.save()
+        openWindow(for: note)
+        windows[note.id]?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        return note
+    }
+
+    /// Opens the KI research assistant for a note, routing "insert" back into the
+    /// given controller (e.g. the overview board's inline editor).
+    func openAssistant(for note: Note, controller: RichTextController) {
+        onOpenAssistant?(note, controller)
+    }
+
+    /// Creates a new whiteboard (diagram) note and shows it.
+    @discardableResult
+    func createWhiteboard() -> Note {
+        let frame = cascadedFrame(size: Note.defaultWhiteboardSize)
+        let note = Note(
+            positionX: frame.origin.x,
+            positionY: frame.origin.y,
+            width: frame.width,
+            height: frame.height,
+            kind: .whiteboard
+        )
+        modelContext.insert(note)
+        try? modelContext.save()
+        openWindow(for: note)
+        windows[note.id]?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        return note
+    }
+
+    // MARK: - Window creation
+
+    private func openWindow(for note: Note) {
+        guard windows[note.id] == nil else {
+            windows[note.id]?.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let frame = NSRect(x: note.positionX, y: note.positionY, width: note.width, height: note.height)
+        let window = NoteWindow(noteID: note.id, contentRect: frame)
+        window.delegate = self
+        // Whiteboards need every in-canvas drag (moving nodes, resizing, panning);
+        // background window-dragging would swallow those, so it's disabled and the
+        // board's toolbar acts as the drag handle instead.
+        window.isMovableByWindowBackground = note.noteKind != .whiteboard
+
+        let controller = controllers[note.id] ?? RichTextController()
+        controllers[note.id] = controller
+
+        let rootView = NoteView(
+            note: note,
+            onClose: { [weak self] in self?.deleteNote(id: note.id) },
+            onGroupChanged: { [weak self] in self?.refreshVisibility(for: note.id) },
+            onContentChanged: { [weak self] in self?.onNoteContentChanged?(note) },
+            onPinToggled: { [weak self] in self?.applyPinLevel(for: note.id) },
+            onHide: { [weak self] in self?.hideNote(id: note.id) },
+            onOpenAssistant: { [weak self] in self?.onOpenAssistant?(note, controller) },
+            onOpenWhiteboardAssistant: { [weak self] context, insertNode in
+                self?.onOpenWhiteboardAssistant?(note, context, insertNode)
+            },
+            richController: controller
+        )
+        .modelContainer(modelContainer)
+        .environment(appearanceSettings)
+        .environment(aiSettings)
+        .environment(miroExport)
+        .environment(googleDocs)
+
+        window.contentView = NSHostingView(rootView: rootView)
+
+        windows[note.id] = window
+        notes[note.id] = note
+        window.level = note.isPinned ? .floating : .normal
+        if isNoteVisible(note) {
+            window.orderFront(nil)
+        }
+    }
+
+    /// Pinned notes float above normal windows; unpinned behave normally (spec §2.1).
+    func applyPinLevel(for id: UUID) {
+        guard let window = windows[id], let note = notes[id] else { return }
+        window.level = note.isPinned ? .floating : .normal
+    }
+
+    // MARK: - Delete
+
+    func deleteNote(id: UUID) {
+        if let window = windows[id] {
+            window.delegate = nil
+            window.close()
+            windows[id] = nil
+        }
+        if let note = notes[id] {
+            modelContext.delete(note)
+            try? modelContext.save()
+        }
+        notes[id] = nil
+        controllers[id] = nil
+    }
+
+    // MARK: - Groups
+
+    /// All groups, ordered for menu display.
+    func allGroups() -> [NoteGroup] {
+        let descriptor = FetchDescriptor<NoteGroup>(
+            sortBy: [SortDescriptor(\.sortOrder), SortDescriptor(\.name)]
+        )
+        return (try? modelContext.fetch(descriptor)) ?? []
+    }
+
+    /// Deletes a group. Its notes are kept but ungrouped (and re-shown if the
+    /// group had been hidden).
+    func deleteGroup(_ group: NoteGroup) {
+        let groupID = group.id
+        let descriptor = FetchDescriptor<Note>(predicate: #Predicate { $0.groupID == groupID })
+        let members = (try? modelContext.fetch(descriptor)) ?? []
+        for note in members {
+            note.groupID = nil
+        }
+        modelContext.delete(group)
+        try? modelContext.save()
+        for note in members {
+            refreshVisibility(for: note.id)
+        }
+    }
+
+    /// Toggles a group's visibility and shows/hides all of its note windows.
+    func setVisibility(_ visible: Bool, forGroup group: NoteGroup) {
+        group.isVisible = visible
+        try? modelContext.save()
+        for (id, window) in windows {
+            guard let note = notes[id], note.groupID == group.id else { continue }
+            visible ? fadeIn(window) : fadeOut(window)
+        }
+    }
+
+    /// Brings a note's window to the front, revealing it if it was hidden.
+    func reveal(noteID id: UUID) {
+        guard let window = windows[id] else { return }
+        if let note = notes[id], note.isHidden {
+            note.isHidden = false
+            try? modelContext.save()
+        }
+        fadeIn(window)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Hides ("closes") a note's window without deleting the note.
+    func hideNote(id: UUID) {
+        guard let window = windows[id], let note = notes[id] else { return }
+        note.isHidden = true
+        note.updatedAt = Date()
+        try? modelContext.save()
+        fadeOut(window)
+    }
+
+    /// Re-shows a previously hidden note.
+    func showNote(id: UUID) {
+        guard let note = notes[id] else { return }
+        note.isHidden = false
+        try? modelContext.save()
+        reveal(noteID: id)
+    }
+
+    /// Currently hidden notes, for the "reopen" menu.
+    func hiddenNotes() -> [Note] {
+        notes.values
+            .filter { $0.isHidden }
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Temporarily hides every note window (does not change per-note state).
+    func hideAll() {
+        for window in windows.values { fadeOut(window) }
+    }
+
+    /// Re-shows every note that should be visible (respects per-note hide +
+    /// group visibility). Notes are pulled onto the *current* Space.
+    func showAll() {
+        NSApp.activate(ignoringOtherApps: true)
+        let groups = allGroups()
+        for (id, window) in windows {
+            guard let note = notes[id], NoteVisibility.isVisible(note: note, groups: groups) else { continue }
+            fadeInOnActiveSpace(window)
+        }
+    }
+
+    /// Brings all visible note windows to the front (e.g. on Dock icon click).
+    func bringAllToFront() {
+        NSApp.activate(ignoringOtherApps: true)
+        let groups = allGroups()
+        var keyWindow: NSWindow?
+        for (id, window) in windows {
+            guard let note = notes[id], NoteVisibility.isVisible(note: note, groups: groups) else { continue }
+            window.orderFront(nil)
+            if keyWindow == nil { keyWindow = window }
+        }
+        keyWindow?.makeKey()
+    }
+
+    /// Re-evaluates a single note's window visibility (after a group change).
+    func refreshVisibility(for id: UUID) {
+        guard let window = windows[id], let note = notes[id] else { return }
+        isNoteVisible(note) ? fadeIn(window) : fadeOut(window)
+    }
+
+    private func isNoteVisible(_ note: Note) -> Bool {
+        NoteVisibility.isVisible(note: note, groups: allGroups())
+    }
+
+    // MARK: - Fade animations
+
+    private func fadeIn(_ window: NSWindow) {
+        guard !window.isVisible || window.alphaValue < 1 else { return }
+        window.alphaValue = 0
+        window.orderFront(nil)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.2
+            window.animator().alphaValue = 1
+        }
+    }
+
+    /// Shows a window on the currently active Space (not the Space where it was
+    /// last visible). Briefly joins all Spaces to get pulled to the current one,
+    /// then pins back to normal so it stays put.
+    private func fadeInOnActiveSpace(_ window: NSWindow) {
+        let original = window.collectionBehavior
+        window.collectionBehavior.insert(.canJoinAllSpaces)
+        window.alphaValue = 0
+        window.orderFront(nil)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.2
+            window.animator().alphaValue = 1
+        }
+        // Restore on the next tick, once the window is on the current Space.
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { window.collectionBehavior = original }
+        }
+    }
+
+    private func fadeOut(_ window: NSWindow) {
+        guard window.isVisible else { return }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.2
+            window.animator().alphaValue = 0
+        }, completionHandler: {
+            // Completion fires on the main thread; hop back onto the actor.
+            MainActor.assumeIsolated {
+                window.orderOut(nil)
+                window.alphaValue = 1
+            }
+        })
+    }
+
+    // MARK: - Frame persistence (NSWindowDelegate)
+
+    func windowDidMove(_ notification: Notification) {
+        persistFrame(from: notification)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        persistFrame(from: notification)
+    }
+
+    private func persistFrame(from notification: Notification) {
+        guard let window = notification.object as? NoteWindow,
+              let note = notes[window.noteID] else { return }
+        let frame = window.frame
+        note.positionX = frame.origin.x
+        note.positionY = frame.origin.y
+        note.width = frame.width
+        note.height = frame.height
+        note.updatedAt = Date()
+        try? modelContext.save()
+    }
+
+    // MARK: - Layout helpers
+
+    private func cascadedFrame(size: CGSize = Note.defaultSize) -> NSRect {
+        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let step = CGFloat(windows.count % 8) * 28
+        let x = visible.midX - size.width / 2 + step
+        let y = visible.midY - size.height / 2 - step
+        return NSRect(x: x, y: y, width: size.width, height: size.height)
+    }
+}

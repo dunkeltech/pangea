@@ -1,0 +1,119 @@
+<svg
+    viewBox="0 0 512 512"
+    xmlns="http://www.w3.org/2000/svg"
+>
+  <title>Pangea Logo: grüner Dino mit gelbem Notizzettel im Maul</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFF4D8" />
+      <stop offset="0.55" stop-color="#FBD877" />
+      <stop offset="1" stop-color="#F3B43A" />
+    </linearGradient>
+    <linearGradient id="head" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5FCB9E" />
+      <stop offset="1" stop-color="#37A97C" />
+    </linearGradient>
+    <linearGradient id="jaw" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3BA87D" />
+      <stop offset="1" stop-color="#2A8E67" />
+    </linearGradient>
+    <linearGradient id="note" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFEB88" />
+      <stop offset="1" stop-color="#FFD84D" />
+    </linearGradient>
+    <!-- Drop shadow decomposed into SVG 1.1 primitives (feDropShadow is rejected
+         by strict validators such as Miro's upload check). -->
+    <filter id="soft" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="9" result="blur" />
+      <feOffset in="blur" dx="0" dy="7" result="offsetBlur" />
+      <feFlood flood-color="#3A2A00" flood-opacity="0.20" result="color" />
+      <feComposite in="color" in2="offsetBlur" operator="in" result="shadow" />
+      <feMerge>
+        <feMergeNode in="shadow" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+
+  <!-- ground shadow -->
+  <ellipse cx="252" cy="420" rx="152" ry="26" fill="#7A4E00" opacity="0.12" />
+
+  <g filter="url(#soft)">
+    <!-- lower jaw -->
+    <path
+            d="M150 300 C150 285 168 279 192 283 L360 293 C392 297 405 302 401 324 C395 362 330 392 250 392 C175 392 150 353 150 300 Z"
+            fill="url(#jaw)"
+        />
+
+    <!-- mouth interior -->
+    <path
+            d="M158 252 H404 C409 274 398 293 352 295 H196 C168 293 156 274 158 252 Z"
+            fill="#26443B"
+        />
+
+    <!-- back teeth (behind note) -->
+    <g fill="#FFFFFF">
+      <path d="M172 250 l16 0 l-8 22 z" />
+      <path d="M206 250 l16 0 l-8 20 z" />
+      <path d="M190 296 l14 0 l-7 -20 z" />
+      <path d="M232 296 l14 0 l-7 -18 z" />
+    </g>
+
+    <!-- upper head + snout -->
+    <path
+            d="M96 252 C90 176 150 128 236 126 C332 123 404 152 419 206 C431 233 424 252 398 259 L250 252 C180 254 120 260 96 252 Z"
+            fill="url(#head)"
+        />
+
+    <!-- subtle cheek highlight -->
+    <ellipse cx="196" cy="212" rx="46" ry="34" fill="#7FD8B2" opacity="0.35" />
+
+    <!-- nostril -->
+    <ellipse cx="392" cy="221" rx="9" ry="7" fill="#245842" opacity="0.85" />
+
+    <!-- eye -->
+    <circle cx="300" cy="188" r="31" fill="#FFFFFF" />
+    <circle cx="308" cy="190" r="15" fill="#223B33" />
+    <circle cx="302" cy="184" r="6" fill="#FFFFFF" />
+
+    <!-- note in mouth -->
+    <g transform="rotate(-9 330 300)">
+      <rect x="256" y="230" width="150" height="150" rx="16" fill="#E4BC3A" />
+      <rect
+                x="252"
+                y="226"
+                width="150"
+                height="150"
+                rx="16"
+                fill="url(#note)"
+            />
+      <!-- folded corner -->
+      <path d="M402 226 l-30 30 v-30 z" fill="#F7DE7C" />
+      <path d="M372 256 h30 l-30 -30 z" fill="#EEC646" />
+      <!-- scribbles -->
+      <g
+                stroke="#9A7A32"
+                stroke-width="7"
+                stroke-linecap="round"
+                opacity="0.75"
+                fill="none"
+            >
+        <path d="M276 280 h94" />
+        <path d="M276 308 h108" />
+        <path d="M276 336 h70" />
+      </g>
+      <!-- push pin -->
+      <circle cx="286" cy="254" r="10" fill="#E5573E" />
+      <circle cx="282" cy="250" r="3.5" fill="#FFFFFF" opacity="0.85" />
+    </g>
+
+    <!-- front teeth biting over the note -->
+    <g fill="#FFFFFF">
+      <path d="M300 250 l16 0 l-8 20 z" />
+      <path d="M340 250 l16 0 l-8 18 z" />
+      <path d="M304 296 l14 0 l-7 -18 z" />
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,35 @@
+<svg
+    viewBox="0 0 512 512"
+    xmlns="http://www.w3.org/2000/svg"
+    role="img"
+    aria-label="Pangea Menüleisten-Symbol: Dino mit Notizzettel"
+>
+  <defs>
+    <mask
+            id="glyph"
+            maskUnits="userSpaceOnUse"
+            x="0"
+            y="0"
+            width="512"
+            height="512"
+        >
+      <rect width="512" height="512" fill="black" />
+      <ellipse cx="215" cy="205" rx="150" ry="122" fill="white" />
+      <rect x="300" y="152" width="132" height="92" rx="36" fill="white" />
+      <ellipse cx="238" cy="322" rx="138" ry="64" fill="white" />
+      <rect x="250" y="250" width="212" height="48" rx="24" fill="black" />
+      <g transform="rotate(-8 381 301)">
+        <rect x="292" y="238" width="178" height="126" rx="20" fill="black" />
+        <rect x="300" y="246" width="162" height="110" rx="16" fill="white" />
+        <g stroke="black" stroke-width="9" stroke-linecap="round">
+          <line x1="322" y1="286" x2="440" y2="286" />
+          <line x1="322" y1="314" x2="452" y2="314" />
+          <line x1="322" y1="342" x2="410" y2="342" />
+        </g>
+      </g>
+      <circle cx="250" cy="174" r="22" fill="black" />
+      <circle cx="406" cy="188" r="9" fill="black" />
+    </mask>
+  </defs>
+  <rect width="512" height="512" fill="#000000" mask="url(#glyph)" />
+</svg>
