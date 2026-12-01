@@ -5,6 +5,7 @@
 
 import XCTest
 import CoreGraphics
+import os
 @testable import Pangea
 
 final class MiroExportTests: XCTestCase {
@@ -96,4 +97,239 @@ final class MiroExportTests: XCTestCase {
         XCTAssertEqual(MiroBoardID.parse("  uXjVNabc=  "), "uXjVNabc=")
         XCTAssertNil(MiroBoardID.parse("   "))
     }
+
+    // MARK: - Error parsing
+
+    func testErrorParseJSONMessage() {
+        let data = Data("{\"message\":\"Rate limit exceeded\"}".utf8)
+        let parsed = MiroError.parseResponse(data: data, contentType: "application/json")
+        XCTAssertEqual(parsed.message, "Rate limit exceeded")
+        XCTAssertNil(parsed.htmlBody)
+    }
+
+    func testErrorParseHTMLBodyStripsMarkupAndKeepsRawHTML() {
+        let html = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <title>502 Bad Gateway</title>
+            <style>body { font-family: sans-serif; color: #333; }</style>
+            <script>console.log("ignore me");</script>
+        </head>
+        <body>
+            <h1>502 Bad Gateway</h1>
+            <p>Cloudflare &amp; Miro could not reach the origin.</p>
+        </body>
+        </html>
+        """
+        let parsed = MiroError.parseResponse(data: Data(html.utf8), contentType: "text/html; charset=utf-8")
+        XCTAssertEqual(parsed.htmlBody, html)
+        XCTAssertTrue(parsed.message.contains("502 Bad Gateway"))
+        XCTAssertTrue(parsed.message.contains("Cloudflare & Miro could not reach the origin."))
+        XCTAssertFalse(parsed.message.contains("font-family"))
+        XCTAssertFalse(parsed.message.contains("console.log"))
+        XCTAssertFalse(parsed.message.contains("<h1>"))
+    }
+
+    func testErrorParsePlainText() {
+        let data = Data("Service temporarily unavailable".utf8)
+        let parsed = MiroError.parseResponse(data: data, contentType: "text/plain")
+        XCTAssertEqual(parsed.message, "Service temporarily unavailable")
+        XCTAssertNil(parsed.htmlBody)
+    }
+
+    // MARK: - Checkpoint store
+
+    func testCheckpointStoreSaveLoadAndClear() {
+        let suiteName = "tech.dunkel.pangea.tests.checkpoint.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = MiroExportCheckpointStore(defaults: { UserDefaults(suiteName: suiteName)! })
+        let noteID = UUID()
+        let nodeID = UUID()
+        let cp = MiroExportCheckpoint(
+            noteID: noteID,
+            boardID: "board123",
+            boardRef: "https://miro.com/app/board/board123/",
+            scope: .all,
+            selectedNodeIDs: [],
+            progress: MiroExportProgress(offset: CGVector(dx: 10, dy: 20), nodeMap: [nodeID: "m1"]),
+            totalNodes: 3,
+            totalEdges: 1,
+            updatedAt: Date()
+        )
+        store.save(cp)
+
+        let loaded = store.checkpoint(noteID: noteID, boardID: "board123", scope: .all)
+        XCTAssertEqual(loaded, cp)
+        XCTAssertEqual(store.checkpoints(for: noteID, scope: .all), [cp])
+        XCTAssertNil(store.checkpoint(noteID: noteID, boardID: "board123", scope: .selection))
+
+        store.clear(noteID: noteID, boardID: "board123", scope: .all)
+        XCTAssertNil(store.checkpoint(noteID: noteID, boardID: "board123", scope: .all))
+    }
+
+    func testCheckpointMatchesSelectionAndAll() {
+        let n1 = DiagramNode(shape: NodeShape.rectangle.rawValue, x: 0, y: 0, width: 50, height: 50, text: "A", colorHex: "#FFFFFF")
+        let n2 = DiagramNode(shape: NodeShape.rectangle.rawValue, x: 100, y: 0, width: 50, height: 50, text: "B", colorHex: "#FFFFFF")
+        let diagram = Diagram(nodes: [n1, n2], edges: [])
+
+        let selCP = MiroExportCheckpoint(
+            noteID: UUID(),
+            boardID: "b1",
+            boardRef: "b1",
+            scope: .selection,
+            selectedNodeIDs: [n1.id, n2.id],
+            progress: MiroExportProgress(offset: .zero, nodeMap: [n1.id: "m1"]),
+            totalNodes: 2,
+            totalEdges: 0,
+            updatedAt: Date()
+        )
+        XCTAssertTrue(selCP.matches(diagram: diagram, scope: .selection))
+        XCTAssertFalse(selCP.matches(diagram: diagram, scope: .all))
+        XCTAssertFalse(selCP.matches(diagram: Diagram(nodes: [n1], edges: []), scope: .selection))
+    }
+
+    // MARK: - Resumable export
+
+    func testExportResumeSkipsCompletedItemsAndPreservesFrameParenting() async throws {
+        let frame = DiagramNode(shape: NodeShape.frame.rawValue, x: 200, y: 150, width: 400, height: 300, text: "Group", colorHex: "#FFFFFF")
+        var child1 = DiagramNode(shape: NodeShape.rectangle.rawValue, x: 220, y: 160, width: 40, height: 20, text: "First", colorHex: "#FFFFFF")
+        var child2 = DiagramNode(shape: NodeShape.rectangle.rawValue, x: 300, y: 200, width: 60, height: 40, text: "Second", colorHex: "#FFFFFF")
+        child1.frameID = frame.id
+        child2.frameID = frame.id
+        let edge = DiagramEdge(from: child1.id, to: child2.id)
+        let diagram = Diagram(nodes: [frame, child1, child2], edges: [edge])
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockMiroURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let client = MiroClient(token: { "test-token" }, session: session)
+
+        let html502 = "<html><head><title>502 Bad Gateway</title></head><body><p>Upstream error</p></body></html>"
+        let firstRunCounter = OSAllocatedUnfairLock(initialState: 0)
+        MockMiroURLProtocol.setHandler { request in
+            let url = request.url!
+            let callIndex = firstRunCounter.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            if callIndex == 1 {
+                return (201, "application/json", Data("{\"id\":\"miro-frame-1\"}".utf8))
+            } else if callIndex == 2 {
+                return (201, "application/json", Data("{\"id\":\"miro-node-1\"}".utf8))
+            } else {
+                XCTAssertTrue(url.path.hasSuffix("/shapes"))
+                return (502, "text/html; charset=utf-8", Data(html502.utf8))
+            }
+        }
+
+        let progressLock = OSAllocatedUnfairLock<MiroExportProgress?>(initialState: nil)
+        do {
+            try await client.exportDiagram(diagram, toBoard: "board1") { progress in
+                progressLock.withLock { $0 = progress }
+            }
+            XCTFail("Expected 502 error on 3rd item")
+        } catch let error as MiroError {
+            guard case let .api(status, message, htmlBody) = error else {
+                return XCTFail("Unexpected MiroError: \(error)")
+            }
+            XCTAssertEqual(status, 502)
+            XCTAssertTrue(message.contains("502 Bad Gateway"))
+            XCTAssertTrue(message.contains("Upstream error"))
+            XCTAssertEqual(htmlBody, html502)
+        }
+
+        let saved = try XCTUnwrap(progressLock.withLock { $0 })
+        XCTAssertEqual(saved.nodeMap[frame.id], "miro-frame-1")
+        XCTAssertEqual(saved.nodeMap[child1.id], "miro-node-1")
+        XCTAssertNil(saved.nodeMap[child2.id])
+        XCTAssertTrue(saved.edgeIDs.isEmpty)
+
+        // Second run: resume from saved progress.
+        let recordedCalls = OSAllocatedUnfairLock<[(path: String, bodyData: Data)]>(initialState: [])
+        MockMiroURLProtocol.setHandler { request in
+            let path = request.url!.path
+            let bodyData = Self.readBody(from: request)
+            recordedCalls.withLock { $0.append((path: path, bodyData: bodyData)) }
+            if path.hasSuffix("/shapes") {
+                return (201, "application/json", Data("{\"id\":\"miro-node-2\"}".utf8))
+            } else if path.hasSuffix("/connectors") {
+                return (201, "application/json", Data("{\"id\":\"miro-conn-1\"}".utf8))
+            }
+            return (500, "application/json", Data("{\"message\":\"Unexpected call \(path)\"}".utf8))
+        }
+
+        let finalProgress = OSAllocatedUnfairLock<MiroExportProgress?>(initialState: nil)
+        try await client.exportDiagram(diagram, toBoard: "board1", resumeFrom: saved) { progress in
+            finalProgress.withLock { $0 = progress }
+        }
+
+        let calls = recordedCalls.withLock { $0 }
+        XCTAssertEqual(calls.count, 2)
+
+        let shapeJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: calls[0].bodyData) as? [String: Any])
+        XCTAssertTrue(calls[0].path.hasSuffix("/shapes"))
+        XCTAssertEqual((shapeJSON["parent"] as? [String: Any])?["id"] as? String, "miro-frame-1")
+        // child2 center = (330, 220); frame top-left = (200, 150) → relative (130, 70)
+        let pos = shapeJSON["position"] as? [String: Any]
+        XCTAssertEqual(pos?["x"] as? Double, 130)
+        XCTAssertEqual(pos?["y"] as? Double, 70)
+
+        let connJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: calls[1].bodyData) as? [String: Any])
+        XCTAssertTrue(calls[1].path.hasSuffix("/connectors"))
+        XCTAssertEqual((connJSON["startItem"] as? [String: Any])?["id"] as? String, "miro-node-1")
+        XCTAssertEqual((connJSON["endItem"] as? [String: Any])?["id"] as? String, "miro-node-2")
+
+        let completed = try XCTUnwrap(finalProgress.withLock { $0 })
+        XCTAssertEqual(completed.nodeMap.count, 3)
+        XCTAssertEqual(completed.edgeIDs, [edge.id])
+    }
+
+    private static func readBody(from request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+}
+
+private final class MockMiroURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) -> (status: Int, contentType: String, data: Data)
+    private static let handlerLock = OSAllocatedUnfairLock<Handler?>(initialState: nil)
+
+    static func setHandler(_ handler: @escaping Handler) {
+        handlerLock.withLock { $0 = handler }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handlerLock.withLock({ $0 }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let result = handler(request)
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: result.status,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": result.contentType]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: result.data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

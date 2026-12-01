@@ -31,12 +31,32 @@
       }
     },
     "%lld %%": {},
+    "%lld element(s) and %lld connection(s) were created in Miro.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld Element(e) und %2$lld Verbindung(en) wurden in Miro angelegt."
+          }
+        }
+      }
+    },
     "%lld element(s) will be copied to the selected board.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "%lld Element(e) werden in das gewählte Board kopiert."
+          }
+        }
+      }
+    },
+    "%lld of %lld element(s) and %lld of %lld connection(s) were already created in Miro.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld von %2$lld Element(en) und %3$lld von %4$lld Verbindung(en) wurden bereits in Miro angelegt."
           }
         }
       }
@@ -420,6 +440,16 @@
         }
       }
     },
+    "Close": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Schließen"
+          }
+        }
+      }
+    },
     "Color": {
       "localizations": {
         "de": {
@@ -466,6 +496,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Verbunden"
+          }
+        }
+      }
+    },
+    "Copied": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopiert"
           }
         }
       }
@@ -731,6 +771,26 @@
         }
       }
     },
+    "Export complete": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export abgeschlossen"
+          }
+        }
+      }
+    },
+    "Export failed": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export fehlgeschlagen"
+          }
+        }
+      }
+    },
     "Export to Miro": {
       "localizations": {
         "de": {
@@ -919,6 +979,26 @@
         }
       }
     },
+    "HTML": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML"
+          }
+        }
+      }
+    },
+    "HTML error response received. Switch to the HTML view to inspect it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML-Fehlerantwort erhalten. Wechsle in die HTML-Ansicht, um sie anzuzeigen."
+          }
+        }
+      }
+    },
     "HTTP requests (GET/HEAD)": {
       "localizations": {
         "de": {
@@ -1075,6 +1155,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Integrationen"
+          }
+        }
+      }
+    },
+    "Interrupted export available": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unterbrochener Export vorhanden"
+          }
+        }
+      }
+    },
+    "Interrupted export found: %lld of %lld element(s) and %lld of %lld connection(s) already created.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unterbrochener Export gefunden: %1$lld von %2$lld Element(en) und %3$lld von %4$lld Verbindung(en) bereits angelegt."
           }
         }
       }
@@ -1387,6 +1487,16 @@
         }
       }
     },
+    "Not connected to Miro": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nicht mit Miro verbunden"
+          }
+        }
+      }
+    },
     "Not connected to Miro. Use “Connect to Miro” in Settings.": {
       "localizations": {
         "de": {
@@ -1403,6 +1513,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Notizen"
+          }
+        }
+      }
+    },
+    "Nothing to export": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nichts zu exportieren"
           }
         }
       }
@@ -1619,6 +1739,16 @@
         }
       }
     },
+    "Resume": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fortsetzen"
+          }
+        }
+      }
+    },
     "Save": {
       "localizations": {
         "de": {
@@ -1809,6 +1939,16 @@
         }
       }
     },
+    "Start Over": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neu exportieren"
+          }
+        }
+      }
+    },
     "Status": {},
     "Style": {
       "localizations": {
@@ -1858,6 +1998,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Die Recherche wurde gestoppt (zu viele Schritte). Bitte grenze die Anweisung ein."
+          }
+        }
+      }
+    },
+    "There are no elements.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keine Elemente vorhanden."
           }
         }
       }
@@ -1998,6 +2148,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Unbenanntes Whiteboard"
+          }
+        }
+      }
+    },
+    "View": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ansicht"
           }
         }
       }

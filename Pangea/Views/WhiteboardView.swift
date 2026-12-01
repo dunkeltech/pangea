@@ -1032,23 +1032,23 @@ private enum ColorTarget: String, Identifiable { case nodes, nodeBorders, edges;
 /// Title + message for the Miro export result alert.
 private struct ExportAlert { var title: String; var message: String }
 
-/// Which part of the whiteboard to export.
-private enum ExportScope { case all, selection }
-
 /// A pending export awaiting a target-board choice.
 private struct ExportRequest: Identifiable {
     let id = UUID()
+    let scope: MiroExportScope
     let diagram: Diagram
 }
 
 /// Sheet that lets the user pick the target Miro board (fetched live) or enter a
-/// board URL/id manually, then triggers the export.
+/// board URL/id manually, then triggers or resumes the export.
 private struct MiroBoardPickerSheet: View {
     let service: MiroExportService
-    let itemCount: Int
+    let noteID: UUID
+    let scope: MiroExportScope
+    let diagram: Diagram
     let defaultBoard: String
     var onCancel: () -> Void
-    var onExport: (String) -> Void
+    var onExport: (_ boardRef: String, _ resumeFrom: MiroExportCheckpoint?) -> Void
 
     @State private var boards: [MiroBoardSummary] = []
     @State private var loading = true
@@ -1056,11 +1056,12 @@ private struct MiroBoardPickerSheet: View {
     @State private var selection: String?
     @State private var manualRef = ""
     @State private var useManual = false
+    @State private var checkpointsByBoardID: [String: MiroExportCheckpoint] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Export to Miro").font(.headline)
-            Text("\(itemCount) element(s) will be copied to the selected board.")
+            Text("\(diagram.nodes.count) element(s) will be copied to the selected board.")
                 .font(.caption).foregroundStyle(.secondary)
 
             if loading {
@@ -1072,7 +1073,16 @@ private struct MiroBoardPickerSheet: View {
                 }
                 List(selection: $selection) {
                     ForEach(boards) { board in
-                        Text(board.name).tag(Optional(board.id))
+                        HStack {
+                            Text(board.name)
+                            Spacer()
+                            if checkpointsByBoardID[board.id] != nil {
+                                Image(systemName: "arrow.clockwise.circle")
+                                    .foregroundStyle(.orange)
+                                    .help("Interrupted export available")
+                            }
+                        }
+                        .tag(Optional(board.id))
                     }
                 }
                 .frame(height: 200)
@@ -1086,17 +1096,39 @@ private struct MiroBoardPickerSheet: View {
             Toggle("Enter board URL/ID manually", isOn: $useManual)
                 .toggleStyle(.checkbox)
 
+            if let cp = activeCheckpoint {
+                let doneNodes = cp.exportedNodeCount(in: diagram)
+                let doneEdges = cp.exportedEdgeCount(in: diagram)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "arrow.clockwise.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("Interrupted export found: \(doneNodes) of \(diagram.nodes.count) element(s) and \(doneEdges) of \(diagram.edges.count) connection(s) already created.")
+                        .font(.caption)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+            }
+
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel, action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                Button("Export") { onExport(chosenRef) }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(chosenRef.isEmpty)
+                if let cp = activeCheckpoint {
+                    Button("Start Over") { onExport(chosenRef, nil) }
+                        .disabled(chosenRef.isEmpty)
+                    Button("Resume") { onExport(chosenRef, cp) }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(chosenRef.isEmpty)
+                } else {
+                    Button("Export") { onExport(chosenRef, nil) }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(chosenRef.isEmpty)
+                }
             }
         }
         .padding(20)
-        .frame(width: 400)
+        .frame(width: 420)
         .task { await load() }
     }
 
@@ -1104,17 +1136,37 @@ private struct MiroBoardPickerSheet: View {
         useManual ? manualRef.trimmingCharacters(in: .whitespacesAndNewlines) : (selection ?? "")
     }
 
+    private var activeCheckpoint: MiroExportCheckpoint? {
+        guard let boardID = MiroBoardID.parse(chosenRef) else { return nil }
+        return checkpointsByBoardID[boardID]
+    }
+
     private func load() async {
         loading = true
         defer { loading = false }
-        manualRef = defaultBoard
+
+        let matching = service.checkpoints(for: noteID, scope: scope)
+            .filter { $0.matches(diagram: diagram, scope: scope) }
+        checkpointsByBoardID = Dictionary(uniqueKeysWithValues: matching.map { ($0.boardID, $0) })
+
+        let latestCheckpoint = matching.first
+        manualRef = latestCheckpoint?.boardRef ?? defaultBoard
+
         do {
             let fetched = try await service.boards()
             boards = fetched
-            // Preselect the configured default board if it's in the list.
-            let defaultID = MiroBoardID.parse(defaultBoard)
-            selection = fetched.first(where: { $0.id == defaultID })?.id ?? fetched.first?.id
-            if fetched.isEmpty { useManual = true }
+            if let latestCheckpoint, fetched.contains(where: { $0.id == latestCheckpoint.boardID }) {
+                selection = latestCheckpoint.boardID
+            } else if let latestCheckpoint {
+                // Interrupted export targeted a board outside the fetched list — open manual field so it can be resumed.
+                useManual = true
+                manualRef = latestCheckpoint.boardRef
+            } else {
+                // Preselect the configured default board if it's in the list.
+                let defaultID = MiroBoardID.parse(defaultBoard)
+                selection = fetched.first(where: { $0.id == defaultID })?.id ?? fetched.first?.id
+                if fetched.isEmpty { useManual = true }
+            }
         } catch {
             loadError = error.localizedDescription
             useManual = true
@@ -1142,6 +1194,7 @@ struct WhiteboardView: View {
     @State private var exportBusy = false
     @State private var exportAlert: ExportAlert?
     @State private var exportRequest: ExportRequest?
+    @State private var exportError: MiroExportErrorState?
     @State private var showEmbedPrompt = false
     @State private var embedURLInput = ""
     @State private var isEditingTitle = false
@@ -1182,12 +1235,24 @@ struct WhiteboardView: View {
         .sheet(item: $exportRequest) { request in
             MiroBoardPickerSheet(
                 service: miroExport,
-                itemCount: request.diagram.nodes.count,
+                noteID: note.id,
+                scope: request.scope,
+                diagram: request.diagram,
                 defaultBoard: MiroCredentials.boardRef,
                 onCancel: { exportRequest = nil },
-                onExport: { boardRef in
+                onExport: { boardRef, resumeFrom in
                     exportRequest = nil
-                    runExport(request.diagram, to: boardRef)
+                    runExport(request.diagram, scope: request.scope, to: boardRef, resumeFrom: resumeFrom)
+                }
+            )
+        }
+        .sheet(item: $exportError) { state in
+            MiroExportErrorSheet(
+                state: state,
+                onDismiss: { exportError = nil },
+                onResume: { checkpoint in
+                    exportError = nil
+                    runExport(state.diagram, scope: state.scope, to: state.boardRef, resumeFrom: checkpoint)
                 }
             )
         }
@@ -1275,34 +1340,56 @@ struct WhiteboardView: View {
     }
 
     /// Validates and opens the board picker for the chosen scope.
-    private func beginExport(_ scope: ExportScope) {
+    private func beginExport(_ scope: MiroExportScope) {
         guard miroExport.isConnected else {
             exportAlert = ExportAlert(
-                title: "Not connected to Miro",
-                message: "Please connect to Miro under “Integrations” in Settings first."
+                title: String(localized: "Not connected to Miro"),
+                message: String(localized: "Please connect to Miro under “Integrations” in Settings first.")
             )
             return
         }
         let diagram = scope == .all ? fullDiagram : selectionDiagram
         guard !diagram.nodes.isEmpty else {
-            exportAlert = ExportAlert(title: "Nothing to export", message: "There are no elements.")
+            exportAlert = ExportAlert(
+                title: String(localized: "Nothing to export"),
+                message: String(localized: "There are no elements.")
+            )
             return
         }
-        exportRequest = ExportRequest(diagram: diagram)
+        exportRequest = ExportRequest(scope: scope, diagram: diagram)
     }
 
-    private func runExport(_ diagram: Diagram, to boardRef: String) {
+    private func runExport(
+        _ diagram: Diagram,
+        scope: MiroExportScope,
+        to boardRef: String,
+        resumeFrom checkpoint: MiroExportCheckpoint? = nil
+    ) {
         exportBusy = true
         Task {
             defer { exportBusy = false }
             do {
-                try await miroExport.export(diagram, to: boardRef)
+                try await miroExport.export(
+                    diagram,
+                    noteID: note.id,
+                    scope: scope,
+                    to: boardRef,
+                    resumeFrom: checkpoint
+                )
                 exportAlert = ExportAlert(
-                    title: "Export abgeschlossen",
-                    message: "\(diagram.nodes.count) element(s) and \(diagram.edges.count) connection(s) were created in Miro."
+                    title: String(localized: "Export complete"),
+                    message: String(localized: "\(diagram.nodes.count) element(s) and \(diagram.edges.count) connection(s) were created in Miro.")
                 )
             } catch {
-                exportAlert = ExportAlert(title: "Export fehlgeschlagen", message: error.localizedDescription)
+                let savedCheckpoint = miroExport.checkpoint(noteID: note.id, boardRef: boardRef, scope: scope)
+                exportError = MiroExportErrorState(
+                    message: error.localizedDescription,
+                    htmlBody: (error as? MiroError)?.htmlBody,
+                    diagram: diagram,
+                    scope: scope,
+                    boardRef: boardRef,
+                    checkpoint: savedCheckpoint
+                )
             }
         }
     }
