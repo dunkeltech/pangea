@@ -1889,6 +1889,16 @@
         }
       }
     },
+    "Show note list": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notizliste anzeigen"
+          }
+        }
+      }
+    },
     "Show on desktop": {
       "localizations": {
         "de": {
@@ -2058,6 +2068,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Nach Miro: Auswahl"
+          }
+        }
+      }
+    },
+    "Toggle note list": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notizliste ein-/ausblenden"
+          }
+        }
+      }
+    },
+    "Toggle sidebar": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sidebar ein-/ausblenden"
           }
         }
       }

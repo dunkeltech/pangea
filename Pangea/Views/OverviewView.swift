@@ -33,6 +33,8 @@ struct OverviewView: View {
     @Query(sort: [SortDescriptor(\NoteGroup.sortOrder), SortDescriptor(\NoteGroup.name)])
     private var groups: [NoteGroup]
 
+    @AppStorage("overview.sidebarVisible") private var sidebarVisible = true
+    @AppStorage("overview.contentListVisible") private var contentListVisible = true
     @State private var scope: OverviewScope = .all
     @State private var query = ""
     @State private var selectedTags: Set<String> = []
@@ -40,6 +42,31 @@ struct OverviewView: View {
     @State private var renamingNote: Note?
     @State private var renameDraft = ""
     @StateObject private var detailController = RichTextController()
+
+    private var layoutState: OverviewLayoutState {
+        OverviewLayoutState(sidebarVisible: sidebarVisible, contentListVisible: contentListVisible)
+    }
+
+    private var columnVisibilityBinding: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { layoutState.visibility },
+            set: { newValue in
+                var state = layoutState
+                state.apply(newValue)
+                sidebarVisible = state.sidebarVisible
+                contentListVisible = state.contentListVisible
+            }
+        )
+    }
+
+    private func updateLayout(_ mutate: (inout OverviewLayoutState) -> Void) {
+        var state = layoutState
+        mutate(&state)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            sidebarVisible = state.sidebarVisible
+            contentListVisible = state.contentListVisible
+        }
+    }
 
     private var results: [Note] {
         OverviewFilter.notes(allNotes, scope: scope, query: query, tags: selectedTags)
@@ -53,7 +80,7 @@ struct OverviewView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: columnVisibilityBinding) {
             sidebar
                 .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 280)
         } content: {
@@ -63,6 +90,26 @@ struct OverviewView: View {
             detailColumn
         }
         .navigationTitle("Overview")
+        .toolbar(removing: .sidebarToggle)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button {
+                    updateLayout { $0.toggleSidebar() }
+                } label: {
+                    Label("Toggle sidebar", systemImage: "sidebar.left")
+                }
+                .help("Toggle sidebar")
+                .keyboardShortcut("s", modifiers: [.control, .command])
+
+                Button {
+                    updateLayout { $0.toggleContentList() }
+                } label: {
+                    Label("Toggle note list", systemImage: "sidebar.squares.left")
+                }
+                .help("Toggle note list")
+                .keyboardShortcut("\\", modifiers: .command)
+            }
+        }
         .alert("Rename whiteboard", isPresented: Binding(
             get: { renamingNote != nil },
             set: { if !$0 { renamingNote = nil } }
@@ -329,12 +376,18 @@ struct OverviewView: View {
             .padding(12)
             .frame(minWidth: 320, minHeight: 300)
         } else {
-            VStack(spacing: 8) {
+            VStack(spacing: 10) {
                 Image(systemName: "note.text")
                     .font(.system(size: 34))
                     .foregroundStyle(.secondary)
                 Text("Select a note")
                     .foregroundStyle(.secondary)
+                if !contentListVisible {
+                    Button("Show note list") {
+                        updateLayout { $0.toggleContentList() }
+                    }
+                    .buttonStyle(.bordered)
+                }
             }
             .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
         }
