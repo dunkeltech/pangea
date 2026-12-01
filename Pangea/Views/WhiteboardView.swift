@@ -1840,9 +1840,13 @@ final class ZoomingScrollView: NSScrollView {
 /// document coordinates — SwiftUI gestures inside a magnified scroll view are
 /// imprecise, so we don't use them. The wheel is left to bubble to the scroll
 /// view for zooming. Text-editing keyboard focus is driven programmatically.
-private final class DiagramCanvasView: NSView, NSMenuItemValidation {
+final class DiagramCanvasView: NSView, NSMenuItemValidation {
     weak var model: WhiteboardModel?
     var requestColor: (() -> Void)?
+    /// Hook for displaying a node's context menu; overridable in tests.
+    var presentContextMenu: (NSMenu, CGPoint, NSView) -> Void = { menu, point, view in
+        menu.popUp(positioning: nil, at: point, in: view)
+    }
     private let hosting: NSHostingView<DiagramContent>
 
     private enum Mode {
@@ -1852,23 +1856,32 @@ private final class DiagramCanvasView: NSView, NSMenuItemValidation {
         case connect(UUID)
         case curve(UUID)
         case pan(grab: CGPoint)
+        case rightPanPending(grab: CGPoint, startWindow: CGPoint)
+        case rightPan(grab: CGPoint)
         case marquee(start: CGPoint)
     }
+    private static let rightPanDragThreshold: CGFloat = 3
     private var mode: Mode = .none
     private var startDoc: CGPoint = .zero
 
-    init(rootView: DiagramContent) {
+    fileprivate init(rootView: DiagramContent) {
         hosting = NSHostingView(rootView: rootView)
         super.init(frame: .zero)
         hosting.autoresizingMask = [.width, .height]
         addSubview(hosting)
     }
+
+    convenience init(model: WhiteboardModel, noteColorHex: String = "#FFFFFF", fontSize: CGFloat = 14) {
+        self.init(rootView: DiagramContent(model: model, noteColorHex: noteColorHex, fontSize: fontSize))
+        self.model = model
+    }
+
     required init?(coder: NSCoder) { fatalError("not used") }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func layout() { super.layout(); hosting.frame = bounds }
-    func update(rootView: DiagramContent) { hosting.rootView = rootView }
+    fileprivate func update(rootView: DiagramContent) { hosting.rootView = rootView }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -1927,12 +1940,28 @@ private final class DiagramCanvasView: NSView, NSMenuItemValidation {
         return scalar.value >= 0x20 && scalar.value != 0x7F // printable, not delete
     }
 
-    // We own all mouse events — except inside the node currently being edited,
-    // where clicks pass through to the SwiftUI TextField (cursor placement, text
-    // selection). Keyboard focus is driven programmatically via @FocusState.
+    private var isRightPanActive: Bool {
+        switch mode {
+        case .rightPanPending, .rightPan: return true
+        default: return false
+        }
+    }
+
+    private func isRightMouseEvent(_ event: NSEvent?) -> Bool {
+        switch event?.type {
+        case .rightMouseDown, .rightMouseDragged, .rightMouseUp: return true
+        default: return false
+        }
+    }
+
+    // We own all mouse events — except left-clicks inside the node currently
+    // being edited or an active embed, where clicks pass through to the text
+    // field or WebView. Right-clicks are always handled here so right-drag
+    // panning works anywhere on the board.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        // Pass events through to SwiftUI only inside the node being edited (text
-        // field) or the embed being interacted with (WebView).
+        if isRightPanActive || isRightMouseEvent(NSApp.currentEvent) {
+            return self
+        }
         if let model, let id = model.editingNodeID ?? model.interactingNodeID,
            let node = model.diagram.node(id) {
             let local = convert(point, from: superview) // clip-view → document coords
@@ -1944,7 +1973,7 @@ private final class DiagramCanvasView: NSView, NSMenuItemValidation {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard let model else { return }
+        guard let model, case .none = mode else { return }
         let p = convert(event.locationInWindow, from: nil)
         startDoc = p
         model.endEditing()
@@ -2011,34 +2040,82 @@ private final class DiagramCanvasView: NSView, NSMenuItemValidation {
             model.marquee = CGRect(x: min(start.x, p.x), y: min(start.y, p.y),
                                    width: abs(p.x - start.x), height: abs(p.y - start.y))
         case .pan(let grab):
-            guard let scrollView = enclosingScrollView else { break }
-            let origin = scrollView.contentView.bounds.origin
-            scrollView.contentView.scroll(to: NSPoint(x: origin.x + (grab.x - p.x), y: origin.y + (grab.y - p.y)))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-            model.syncFromScrollView()
-        case .none: break
+            pan(from: grab, to: p)
+        case .rightPanPending, .rightPan, .none: break
         }
     }
 
     override func mouseUp(with event: NSEvent) {
-        defer { mode = .none }
-        guard let model else { return }
+        guard let model else {
+            if !isRightPanActive { mode = .none }
+            return
+        }
         let p = convert(event.locationInWindow, from: nil)
         switch mode {
-        case .dragNodes: model.endGroupDrag()
-        case .resize(let id): model.endResize(id)
-        case .curve(let id): model.endEdgeCurve(id)
-        case .connect: model.finishDraft(at: p)
-        case .marquee: model.finishMarquee()
-        case .pan, .none: break
+        case .dragNodes: model.endGroupDrag(); mode = .none
+        case .resize(let id): model.endResize(id); mode = .none
+        case .curve(let id): model.endEdgeCurve(id); mode = .none
+        case .connect: model.finishDraft(at: p); mode = .none
+        case .marquee: model.finishMarquee(); mode = .none
+        case .pan, .none: mode = .none
+        case .rightPanPending, .rightPan: break
         }
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        guard let model else { return }
+        guard model != nil, case .none = mode else { return }
         let p = convert(event.locationInWindow, from: nil)
-        guard let id = model.hitTestNode(at: p) else { super.rightMouseDown(with: event); return }
-        if !model.isNodeSelected(id) { model.selectNodeIncludingGroup(id) }
+        mode = .rightPanPending(grab: p, startWindow: event.locationInWindow)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        guard model != nil else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        switch mode {
+        case .rightPanPending(let grab, let startWindow):
+            let w = event.locationInWindow
+            guard hypot(w.x - startWindow.x, w.y - startWindow.y) >= Self.rightPanDragThreshold else { return }
+            mode = .rightPan(grab: grab)
+            NSCursor.closedHand.set()
+            pan(from: grab, to: p)
+        case .rightPan(let grab):
+            pan(from: grab, to: p)
+        default:
+            break
+        }
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        switch mode {
+        case .rightPan:
+            mode = .none
+            NSCursor.arrow.set()
+        case .rightPanPending:
+            mode = .none
+            guard let model else { return }
+            let p = convert(event.locationInWindow, from: nil)
+            guard let id = model.hitTestNode(at: p) else { return }
+            model.endEditing()
+            model.endInteracting()
+            window?.makeFirstResponder(self)
+            if !model.isNodeSelected(id) { model.selectNodeIncludingGroup(id) }
+            showContextMenu(for: id, at: p)
+        default:
+            break
+        }
+    }
+
+    private func pan(from grab: CGPoint, to point: CGPoint) {
+        guard let model, let scrollView = enclosingScrollView else { return }
+        let origin = scrollView.contentView.bounds.origin
+        scrollView.contentView.scroll(to: NSPoint(x: origin.x + (grab.x - point.x),
+                                                  y: origin.y + (grab.y - point.y)))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        model.syncFromScrollView()
+    }
+
+    private func showContextMenu(for id: UUID, at point: CGPoint) {
+        guard let model else { return }
         let menu = NSMenu()
         let edit = NSMenuItem(title: "Text bearbeiten", action: #selector(ctxEdit), keyEquivalent: "")
         edit.target = self; edit.representedObject = id
@@ -2058,7 +2135,7 @@ private final class DiagramCanvasView: NSView, NSMenuItemValidation {
         let delete = NSMenuItem(title: String(localized: "Delete"), action: #selector(ctxDelete), keyEquivalent: "")
         delete.target = self; delete.representedObject = id
         menu.addItem(delete)
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        presentContextMenu(menu, point, self)
     }
 
     @objc private func ctxEdit(_ sender: NSMenuItem) {
@@ -2499,6 +2576,18 @@ private final class NodeTextView: NSTextView {
             return
         }
         super.keyDown(with: event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        enclosingScrollView?.documentView?.rightMouseDown(with: event)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        enclosingScrollView?.documentView?.rightMouseDragged(with: event)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        enclosingScrollView?.documentView?.rightMouseUp(with: event)
     }
 }
 
