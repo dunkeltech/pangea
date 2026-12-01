@@ -1539,6 +1539,16 @@
       }
     },
     "OpenRouter": {},
+    "Opens the overview window on launch instead of individual note windows.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Öffnet beim Start das Übersichtsfenster statt einzelner Notizfenster."
+          }
+        }
+      }
+    },
     "Overview": {
       "localizations": {
         "de": {
@@ -1955,6 +1965,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Neu exportieren"
+          }
+        }
+      }
+    },
+    "Start in overview": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In der Übersicht starten"
           }
         }
       }

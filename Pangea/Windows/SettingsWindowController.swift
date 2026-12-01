@@ -10,6 +10,7 @@ import SwiftUI
 final class SettingsWindowController {
     private let settings: AISettings
     private let appearance: AppearanceSettings
+    private let behavior: BehaviorSettings
     private let miroAuth: MiroAuth
     private let googleAuth: GoogleAuth
     private let profileManager: ProfileManager
@@ -24,6 +25,7 @@ final class SettingsWindowController {
     init(
         settings: AISettings,
         appearance: AppearanceSettings,
+        behavior: BehaviorSettings,
         miroAuth: MiroAuth,
         googleAuth: GoogleAuth,
         profileManager: ProfileManager,
@@ -36,6 +38,7 @@ final class SettingsWindowController {
     ) {
         self.settings = settings
         self.appearance = appearance
+        self.behavior = behavior
         self.miroAuth = miroAuth
         self.googleAuth = googleAuth
         self.profileManager = profileManager
@@ -52,6 +55,7 @@ final class SettingsWindowController {
             let root = SettingsView(
                 settings: settings,
                 appearance: appearance,
+                behavior: behavior,
                 miroAuth: miroAuth,
                 googleAuth: googleAuth,
                 profileManager: profileManager,

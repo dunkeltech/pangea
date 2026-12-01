@@ -21,13 +21,15 @@ enum NoteVisibility {
 struct OverviewWindowSuppression {
     private(set) var isActive = false
     private(set) var suppressedIDs: Set<UUID> = []
+    private var enrollEligibleNotes = true
 
     /// Enters overview mode, recording currently visible window IDs. Returns
     /// `false` if already active so a repeated open does not overwrite state.
     @discardableResult
-    mutating func begin(visibleNoteIDs: some Sequence<UUID>) -> Bool {
+    mutating func begin(visibleNoteIDs: some Sequence<UUID>, enrollEligibleNotes: Bool = true) -> Bool {
         guard !isActive else { return false }
         isActive = true
+        self.enrollEligibleNotes = enrollEligibleNotes
         suppressedIDs = Set(visibleNoteIDs)
         return true
     }
@@ -36,6 +38,7 @@ struct OverviewWindowSuppression {
     mutating func end() -> Set<UUID> {
         guard isActive else { return [] }
         isActive = false
+        enrollEligibleNotes = true
         let toRestore = suppressedIDs
         suppressedIDs.removeAll()
         return toRestore
@@ -45,10 +48,19 @@ struct OverviewWindowSuppression {
     mutating func setEligible(_ eligible: Bool, for id: UUID) {
         guard isActive else { return }
         if eligible {
-            suppressedIDs.insert(id)
+            if enrollEligibleNotes {
+                suppressedIDs.insert(id)
+            }
         } else {
             suppressedIDs.remove(id)
         }
+    }
+
+    /// Marks a note for restoration when overview closes regardless of
+    /// `enrollEligibleNotes` (e.g. an explicit "Show all notes" action).
+    mutating func forceEligible(_ id: UUID) {
+        guard isActive else { return }
+        suppressedIDs.insert(id)
     }
 
     /// Removes a note from pending restoration (e.g. deleted, hidden, or

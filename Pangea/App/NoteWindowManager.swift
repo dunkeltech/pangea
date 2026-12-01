@@ -15,6 +15,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     private let modelContext: ModelContext
     private let appearanceSettings: AppearanceSettings
     private let aiSettings: AISettings
+    private let behaviorSettings: BehaviorSettings
     private let miroExport: MiroExportService
     private let googleDocs: GoogleDocService
     private var windows: [UUID: NoteWindow] = [:]
@@ -32,11 +33,12 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     /// diagram-text context provider and an insert-as-node handler.
     var onOpenWhiteboardAssistant: ((Note, @escaping () -> String, @escaping (String) -> Void) -> Void)?
 
-    init(modelContainer: ModelContainer, appearanceSettings: AppearanceSettings, aiSettings: AISettings, miroExport: MiroExportService, googleDocs: GoogleDocService) {
+    init(modelContainer: ModelContainer, appearanceSettings: AppearanceSettings, aiSettings: AISettings, behaviorSettings: BehaviorSettings, miroExport: MiroExportService, googleDocs: GoogleDocService) {
         self.modelContainer = modelContainer
         self.modelContext = modelContainer.mainContext
         self.appearanceSettings = appearanceSettings
         self.aiSettings = aiSettings
+        self.behaviorSettings = behaviorSettings
         self.miroExport = miroExport
         self.googleDocs = googleDocs
         super.init()
@@ -45,11 +47,11 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     // MARK: - Restore
 
     /// Opens a window for every persisted note. Call once at launch.
-    func restoreAllNotes() {
+    func restoreAllNotes(revealWindows: Bool = true) {
         let descriptor = FetchDescriptor<Note>(sortBy: [SortDescriptor(\.createdAt)])
         let stored = (try? modelContext.fetch(descriptor)) ?? []
         for note in stored {
-            openWindow(for: note)
+            openWindow(for: note, revealWindow: revealWindows)
         }
     }
 
@@ -155,9 +157,13 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         notes[note.id] = note
         window.level = note.isPinned ? .floating : .normal
         if isNoteVisible(note) {
-            if overviewSuppression.isActive || !revealWindow {
-                overviewSuppression.setEligible(true, for: note.id)
-            } else {
+            if overviewSuppression.isActive {
+                if revealWindow {
+                    overviewSuppression.forceEligible(note.id)
+                } else {
+                    overviewSuppression.setEligible(true, for: note.id)
+                }
+            } else if revealWindow {
                 window.orderFront(nil)
             }
         }
@@ -285,7 +291,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let groups = allGroups()
         if overviewSuppression.isActive {
             for (id, note) in notes where NoteVisibility.isVisible(note: note, groups: groups) {
-                overviewSuppression.setEligible(true, for: id)
+                overviewSuppression.forceEligible(id)
             }
             return
         }
@@ -303,7 +309,8 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             let visibleIDs = windows.compactMap { id, window in
                 (window.isVisible && !fadingOutWindows.contains(ObjectIdentifier(window))) ? id : nil
             }
-            guard overviewSuppression.begin(visibleNoteIDs: visibleIDs) else { return }
+            let enrollEligibleNotes = !behaviorSettings.startInOverview
+            guard overviewSuppression.begin(visibleNoteIDs: visibleIDs, enrollEligibleNotes: enrollEligibleNotes) else { return }
             for id in visibleIDs {
                 if let window = windows[id] { fadeOut(window) }
             }
@@ -320,14 +327,24 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Brings all visible note windows to the front (e.g. on Dock icon click).
-    func bringAllToFront() {
+    /// Whether at least one note/whiteboard window is currently visible on screen.
+    var hasVisibleWindows: Bool {
+        windows.values.contains { $0.isVisible && !fadingOutWindows.contains(ObjectIdentifier($0)) }
+    }
+
+    /// Brings note windows to the front (e.g. on Dock icon click).
+    /// When `visibleOnly` is true, only already-open windows are brought forward.
+    func bringAllToFront(visibleOnly: Bool = false) {
         guard !overviewSuppression.isActive else { return }
         NSApp.activate(ignoringOtherApps: true)
         let groups = allGroups()
         var keyWindow: NSWindow?
         for (id, window) in windows {
-            guard let note = notes[id], NoteVisibility.isVisible(note: note, groups: groups) else { continue }
+            if visibleOnly {
+                guard window.isVisible && !fadingOutWindows.contains(ObjectIdentifier(window)) else { continue }
+            } else {
+                guard let note = notes[id], NoteVisibility.isVisible(note: note, groups: groups) else { continue }
+            }
             window.orderFront(nil)
             if keyWindow == nil { keyWindow = window }
         }

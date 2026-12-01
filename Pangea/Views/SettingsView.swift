@@ -11,6 +11,7 @@ import Carbon.HIToolbox
 struct SettingsView: View {
     @Bindable var settings: AISettings
     @Bindable var appearance: AppearanceSettings
+    @Bindable var behavior: BehaviorSettings
     @ObservedObject var miroAuth: MiroAuth
     @ObservedObject var googleAuth: GoogleAuth
     @ObservedObject var profileManager: ProfileManager
@@ -324,7 +325,7 @@ struct SettingsView: View {
                     Button("Create", action: addProfile)
                         .disabled(newProfileName.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                Text("Each profile has its own notes/whiteboards, AI settings and integrations "
+                Text("Each profile has its own notes/whiteboards, startup behavior, AI settings and integrations "
                      + "(Miro/Google). Switching relaunches Pangea. Appearance and keyboard shortcuts "
                      + "are shared across profiles.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -348,6 +349,9 @@ struct SettingsView: View {
                         do { try LoginItemService.setEnabled(newValue) }
                         catch { launchAtLogin = LoginItemService.isEnabled }
                     }
+                Toggle("Start in overview", isOn: $behavior.startInOverview)
+                Text("Opens the overview window on launch instead of individual note windows.")
+                    .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("Embedding delay") {
                     Stepper(value: $settings.debounceSeconds, in: 0.5...10, step: 0.5) {
                         Text("\(settings.debounceSeconds, specifier: "%.1f") s")

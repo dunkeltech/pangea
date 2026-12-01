@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyManager: HotKeyManager!
     private var aiSettings: AISettings!
     private var appearanceSettings: AppearanceSettings!
+    private var behaviorSettings: BehaviorSettings!
     private var embeddingService: EmbeddingService!
     private var chatService: ChatService!
     private var chatController: ChatWindowController!
@@ -65,8 +66,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Standard main menu so text-editing shortcuts work in notes and search.
         NSApp.mainMenu = AppMenu.makeMainMenu()
 
-        // Appearance + hotkeys stay global; KI settings are per-profile.
+        // Appearance + hotkeys stay global; KI + behavior settings are per-profile.
         appearanceSettings = AppearanceSettings()
+        behaviorSettings = BehaviorSettings(defaults: ProfileManager.activeDefaults)
 
         // AI stack (all gated by the global toggle in AISettings).
         aiSettings = AISettings(defaults: ProfileManager.activeDefaults)
@@ -97,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             modelContainer: modelContainer,
             appearanceSettings: appearanceSettings,
             aiSettings: aiSettings,
+            behaviorSettings: behaviorSettings,
             miroExport: miroExport,
             googleDocs: googleDocs
         )
@@ -158,6 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsController = SettingsWindowController(
             settings: aiSettings,
             appearance: appearanceSettings,
+            behavior: behaviorSettings,
             miroAuth: miroAuth,
             googleAuth: googleAuth,
             profileManager: ProfileManager.shared,
@@ -220,14 +224,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.overviewController.open()
         }
 
-        windowManager.restoreAllNotes()
+        if behaviorSettings.startInOverview {
+            windowManager.restoreAllNotes(revealWindows: false)
+            overviewController.open()
+        } else {
+            windowManager.restoreAllNotes()
+        }
     }
 
     /// Dock icon clicked (with or without visible windows): bring notes forward,
-    /// or focus the overview when it is open.
+    /// or focus the overview when it is open (or configured as default view).
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if overviewController?.isVisible == true {
             overviewController.open()
+        } else if behaviorSettings?.startInOverview == true {
+            if windowManager?.hasVisibleWindows == true {
+                windowManager?.bringAllToFront(visibleOnly: true)
+            } else {
+                overviewController?.open()
+            }
         } else {
             windowManager?.bringAllToFront()
         }
