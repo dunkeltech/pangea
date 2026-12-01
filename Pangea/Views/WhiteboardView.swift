@@ -294,6 +294,21 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
 
     // MARK: - Nodes
 
+    /// Appends a newly inserted node, shifts the diagram if it landed at
+    /// negative coordinates, and persists.
+    private func appendNode(_ node: DiagramNode, startEditing: Bool = false) {
+        performUndoableMutation {
+            diagram.nodes.append(node)
+            selectOnly(node: node.id)
+            shiftContentIntoBounds()
+        }
+        if startEditing {
+            editBeforeSnapshot = currentSnapshot()
+            editingNodeID = node.id
+        }
+        persist()
+    }
+
     func addNode(_ shape: NodeShape, colorHex: String? = nil) {
         let size = Self.defaultSize(for: shape)
         let centre = visibleCentre
@@ -306,13 +321,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
             text: "",
             colorHex: colorHex ?? (shape == .text ? "#000000" : "#FFFFFF")
         )
-        performUndoableMutation {
-            diagram.nodes.append(node)
-            selectOnly(node: node.id)
-        }
-        editBeforeSnapshot = currentSnapshot()
-        editingNodeID = node.id
-        persist()
+        appendNode(node, startEditing: true)
     }
 
     static func defaultSize(for shape: NodeShape) -> CGSize {
@@ -339,13 +348,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
         )
         node.borderColorHex = "#C7C7CC"
         node.borderWidth = 1
-        performUndoableMutation {
-            diagram.nodes.append(node)
-            selectOnly(node: node.id)
-        }
-        editBeforeSnapshot = currentSnapshot()
-        editingNodeID = node.id
-        persist()
+        appendNode(node, startEditing: true)
     }
 
     /// Inserts a rectangle node holding the given text (e.g. an AI answer) at the
@@ -362,11 +365,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
             text: text.trimmingCharacters(in: .whitespacesAndNewlines),
             colorHex: "#FFFFFF"
         )
-        performUndoableMutation {
-            diagram.nodes.append(node)
-            selectOnly(node: node.id)
-        }
-        persist()
+        appendNode(node)
     }
 
     /// Inserts an image node (from paste or file import) at the visible centre,
@@ -387,11 +386,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
             colorHex: "#FFFFFF"
         )
         node.imageData = data
-        performUndoableMutation {
-            diagram.nodes.append(node)
-            selectOnly(node: node.id)
-        }
-        persist()
+        appendNode(node)
     }
 
     /// Inserts an embed node (Google Doc/Sheet) at the visible centre; returns id.
@@ -411,11 +406,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
         node.embedURL = url
         node.embedTitle = title
         node.embedText = text
-        performUndoableMutation {
-            diagram.nodes.append(node)
-            selectOnly(node: node.id)
-        }
-        persist()
+        appendNode(node)
         return node.id
     }
 
@@ -1787,10 +1778,37 @@ private struct DiagramScrollView: NSViewRepresentable {
     }
 }
 
+/// Clip view that lets the viewport pan and zoom freely outside `[0, documentSize]`
+/// instead of clamping back onto the document edges during zoom, and forwards
+/// clicks outside the document frame to `documentView`.
+final class WhiteboardClipView: NSClipView {
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        proposedBounds
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        if hit === self, let doc = documentView {
+            return doc
+        }
+        return hit
+    }
+}
+
 /// `NSScrollView` where the plain mouse wheel zooms (centred on the pointer) and
 /// the trackpad/precise deltas scroll (pan) as usual. The document view lets the
 /// wheel event bubble up to here, so zooming works over nodes too.
-private final class ZoomingScrollView: NSScrollView {
+final class ZoomingScrollView: NSScrollView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        let clip = WhiteboardClipView()
+        clip.drawsBackground = false
+        contentView = clip
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
     override func scrollWheel(with event: NSEvent) {
         if event.hasPreciseScrollingDeltas || event.phase != [] || event.momentumPhase != [] {
             super.scrollWheel(with: event) // trackpad → pan
@@ -1799,8 +1817,19 @@ private final class ZoomingScrollView: NSScrollView {
         guard event.scrollingDeltaY != 0 else { return }
         let factor: CGFloat = event.scrollingDeltaY > 0 ? 1.1 : 1 / 1.1
         let newMag = min(max(magnification * factor, minMagnification), maxMagnification)
-        let point = contentView.convert(event.locationInWindow, from: nil)
+        guard newMag != magnification else { return }
+        let point = contentView.convert(windowPoint(for: event), from: nil)
         setMagnification(newMag, centeredAt: point)
+    }
+
+    private func windowPoint(for event: NSEvent) -> NSPoint {
+        if let eventWindow = event.window {
+            if eventWindow === window || window == nil {
+                return event.locationInWindow
+            }
+            return window!.convertPoint(fromScreen: eventWindow.convertPoint(toScreen: event.locationInWindow))
+        }
+        return window?.convertPoint(fromScreen: event.locationInWindow) ?? event.locationInWindow
     }
 }
 
