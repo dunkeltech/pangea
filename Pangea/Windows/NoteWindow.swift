@@ -5,6 +5,16 @@
 
 import AppKit
 
+/// Bridges AppKit `undo:` / `redo:` menu actions from `NoteWindow` to the
+/// active `WhiteboardModel` when focus sits outside the canvas (e.g. toolbar).
+@MainActor
+protocol WhiteboardUndoHandling: AnyObject {
+    var canUndo: Bool { get }
+    var canRedo: Bool { get }
+    func undo()
+    func redo()
+}
+
 /// A borderless, draggable window for a single note.
 ///
 /// Borderless windows cannot become key by default, which breaks text input —
@@ -12,6 +22,8 @@ import AppKit
 final class NoteWindow: NSPanel {
     /// The note this window presents.
     let noteID: UUID
+    /// Set by `DiagramCanvasView` when the note is a whiteboard.
+    weak var whiteboardUndoHandler: (any WhiteboardUndoHandling)?
 
     init(noteID: UUID, contentRect: NSRect) {
         self.noteID = noteID
@@ -40,4 +52,26 @@ final class NoteWindow: NSPanel {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    @objc func undo(_ sender: Any?) {
+        whiteboardUndoHandler?.undo()
+    }
+
+    @objc func redo(_ sender: Any?) {
+        whiteboardUndoHandler?.redo()
+    }
+
+    override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if let handler = whiteboardUndoHandler {
+            switch menuItem.action {
+            case Selector(("undo:")):
+                return handler.canUndo
+            case Selector(("redo:")):
+                return handler.canRedo
+            default:
+                break
+            }
+        }
+        return super.validateMenuItem(menuItem)
+    }
 }

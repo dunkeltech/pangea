@@ -65,4 +65,14 @@ final class DiagramTextTests: XCTestCase {
         let text = DiagramText.describe(Diagram(nodes: [a, b], edges: [edge]))
         XCTAssertTrue(text.contains("Element 1"))
     }
+
+    func testDescribeIncludesWhiteboardTitle() {
+        XCTAssertEqual(
+            DiagramText.describe(.empty, title: "Roadmap"),
+            "Empty whiteboard “Roadmap” (no elements)."
+        )
+        let a = node(.rectangle, "API")
+        let text = DiagramText.describe(Diagram(nodes: [a], edges: []), title: "Backend")
+        XCTAssertTrue(text.hasPrefix("Whiteboard “Backend” with 1 element"))
+    }
 }

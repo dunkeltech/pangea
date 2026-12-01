@@ -120,7 +120,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             header.isEnabled = false
             menu.addItem(header)
             for note in hidden {
-                let title = "  " + NoteSearch.snippet(for: note.content)
+                let title = "  " + NoteSearch.displayTitle(for: note)
                 let item = NSMenuItem(title: title, action: #selector(showHiddenNote(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = note.id

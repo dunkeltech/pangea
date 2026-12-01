@@ -1549,12 +1549,42 @@
         }
       }
     },
+    "Redo (⌘⇧Z)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wiederholen (⌘⇧Z)"
+          }
+        }
+      }
+    },
     "Refresh content": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Inhalt aktualisieren"
+          }
+        }
+      }
+    },
+    "Rename whiteboard": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Whiteboard umbenennen"
+          }
+        }
+      }
+    },
+    "Rename…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Umbenennen…"
           }
         }
       }
@@ -1585,6 +1615,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Vorschau-Anmeldung zurücksetzen"
+          }
+        }
+      }
+    },
+    "Save": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Speichern"
           }
         }
       }
@@ -1912,6 +1952,16 @@
         }
       }
     },
+    "Undo (⌘Z)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Widerrufen (⌘Z)"
+          }
+        }
+      }
+    },
     "Ungroup (⌘⇧G)": {
       "localizations": {
         "de": {
@@ -1942,6 +1992,16 @@
         }
       }
     },
+    "Untitled whiteboard": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unbenanntes Whiteboard"
+          }
+        }
+      }
+    },
     "Visible": {
       "localizations": {
         "de": {
@@ -1958,6 +2018,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Websuche"
+          }
+        }
+      }
+    },
+    "Whiteboard": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Whiteboard"
           }
         }
       }

@@ -119,7 +119,12 @@ struct SearchView: View {
                 .fill(Color(hex: note.colorHex))
                 .frame(width: 12, height: 12)
                 .overlay(Circle().stroke(.primary.opacity(0.15), lineWidth: 1))
-            Text(NoteSearch.snippet(for: note.content))
+            if note.noteKind == .whiteboard {
+                Image(systemName: "scribble.variable")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            Text(NoteSearch.displayTitle(for: note))
                 .lineLimit(1)
             Spacer(minLength: 0)
         }

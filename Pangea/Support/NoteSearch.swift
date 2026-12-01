@@ -11,7 +11,7 @@ enum NoteSearch {
     static func filter(_ notes: [Note], query: String) -> [Note] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return [] }
-        return notes.filter { $0.content.lowercased().contains(needle) }
+        return notes.filter { matches($0, needle: needle) }
     }
 
     /// Filters by text query and/or selected tags. A note matches if it has
@@ -27,10 +27,15 @@ enum NoteSearch {
                 guard !noteTags.isDisjoint(with: tags) else { return false }
             }
             if !needle.isEmpty {
-                guard note.content.lowercased().contains(needle) else { return false }
+                guard matches(note, needle: needle) else { return false }
             }
             return true
         }
+    }
+
+    private static func matches(_ note: Note, needle: String) -> Bool {
+        note.content.lowercased().contains(needle)
+            || note.title.lowercased().contains(needle)
     }
 
     /// A one-line preview of a note for the results list.
@@ -41,5 +46,14 @@ enum NoteSearch {
             .map(String.init) ?? ""
         let trimmed = firstLine.trimmingCharacters(in: .whitespaces)
         return trimmed.isEmpty ? String(localized: "Empty note") : trimmed
+    }
+
+    /// Display title for lists and menus: whiteboards prefer their user-given
+    /// name (falling back to "Whiteboard"); text notes use the first-line snippet.
+    static func displayTitle(for note: Note) -> String {
+        if note.noteKind == .whiteboard {
+            return note.whiteboardTitle ?? String(localized: "Whiteboard")
+        }
+        return snippet(for: note.content)
     }
 }

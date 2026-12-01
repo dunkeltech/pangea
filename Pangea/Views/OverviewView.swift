@@ -27,6 +27,7 @@ struct OverviewActions {
 struct OverviewView: View {
     let actions: OverviewActions
 
+    @Environment(\.modelContext) private var modelContext
     @Query(sort: [SortDescriptor(\Note.updatedAt, order: .reverse)])
     private var allNotes: [Note]
     @Query(sort: [SortDescriptor(\NoteGroup.sortOrder), SortDescriptor(\NoteGroup.name)])
@@ -36,6 +37,8 @@ struct OverviewView: View {
     @State private var query = ""
     @State private var selectedTags: Set<String> = []
     @State private var selectionID: UUID?
+    @State private var renamingNote: Note?
+    @State private var renameDraft = ""
     @StateObject private var detailController = RichTextController()
 
     private var results: [Note] {
@@ -60,6 +63,14 @@ struct OverviewView: View {
             detailColumn
         }
         .navigationTitle("Overview")
+        .alert("Rename whiteboard", isPresented: Binding(
+            get: { renamingNote != nil },
+            set: { if !$0 { renamingNote = nil } }
+        )) {
+            TextField("Name", text: $renameDraft)
+            Button("Save") { commitRename() }
+            Button("Cancel", role: .cancel) { renamingNote = nil }
+        }
     }
 
     // MARK: - Sidebar
@@ -187,6 +198,7 @@ struct OverviewView: View {
         let stats = TodoParser.stats(in: note.content)
 
         let isWhiteboard = note.noteKind == .whiteboard
+        let hasWhiteboardTitle = isWhiteboard && note.whiteboardTitle != nil
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
                 if isWhiteboard {
@@ -194,7 +206,7 @@ struct OverviewView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(textColor.opacity(0.8))
                 }
-                Text(isWhiteboard ? "Whiteboard" : NoteSearch.snippet(for: note.content))
+                Text(NoteSearch.displayTitle(for: note))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(textColor)
                     .lineLimit(2)
@@ -202,6 +214,15 @@ struct OverviewView: View {
                 if note.isPinned {
                     Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(textColor.opacity(0.7))
                 }
+            }
+
+            if hasWhiteboardTitle {
+                Text("Whiteboard")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(textColor.opacity(0.65))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(textColor.opacity(0.08), in: Capsule())
             }
 
             if let stats {
@@ -251,6 +272,12 @@ struct OverviewView: View {
     @ViewBuilder
     private func cardMenu(for note: Note) -> some View {
         Button { actions.reveal(note.id) } label: { Label("Show on desktop", systemImage: "macwindow") }
+        if note.noteKind == .whiteboard {
+            Button {
+                renameDraft = note.title
+                renamingNote = note
+            } label: { Label("Rename…", systemImage: "pencil") }
+        }
         if note.isHidden {
             Button { actions.show(note.id) } label: { Label("Show", systemImage: "eye") }
         } else {
@@ -261,6 +288,22 @@ struct OverviewView: View {
             if selectionID == note.id { selectionID = nil }
             actions.delete(note.id)
         } label: { Label("Delete", systemImage: "trash") }
+    }
+
+    private func commitRename() {
+        guard let note = renamingNote else { return }
+        renamingNote = nil
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard note.title != trimmed else { return }
+        note.title = trimmed
+        let diagram = DiagramStore.decode(note.diagramData)
+        let summary = DiagramText.describe(diagram, title: note.whiteboardTitle)
+        if note.content != summary {
+            note.content = summary
+        }
+        note.updatedAt = Date()
+        try? modelContext.save()
+        actions.contentChanged(note)
     }
 
     // MARK: - Detail column

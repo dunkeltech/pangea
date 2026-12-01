@@ -29,6 +29,8 @@ final class Note {
 
     /// Note type: `"text"` (default) or `"whiteboard"`. See `NoteKind`.
     var kind: String = NoteKind.text.rawValue
+    /// Optional user-assigned name (used for whiteboards).
+    var title: String = ""
     /// Serialised `Diagram` for whiteboard notes; `nil` for text notes.
     var diagramData: Data?
 
@@ -64,6 +66,7 @@ final class Note {
         self.isHidden = false
         self.groupID = nil
         self.kind = kind.rawValue
+        self.title = ""
         self.diagramData = nil
         self.rtfData = nil
         self.embedding = nil
@@ -76,6 +79,12 @@ final class Note {
 
     /// Typed accessor for `kind`.
     var noteKind: NoteKind { NoteKind(rawValue: kind) ?? .text }
+
+    /// Trimmed non-empty `title`, or `nil` when unnamed.
+    var whiteboardTitle: String? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     static let defaultColorHex = "#FFF4B8"
     static let defaultSize = CGSize(width: 260, height: 260)

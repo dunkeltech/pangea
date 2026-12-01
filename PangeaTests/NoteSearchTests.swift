@@ -65,4 +65,25 @@ final class NoteSearchTests: XCTestCase {
         let hits = NoteSearch.filter([a, b], query: "milch", tags: ["einkauf"])
         XCTAssertEqual(hits.map(\.content), ["Milch kaufen #einkauf"])
     }
+
+    // MARK: - Whiteboard titles
+
+    func testSearchMatchesWhiteboardTitle() {
+        let board = Note(content: "Empty whiteboard (no elements).", positionX: 0, positionY: 0, kind: .whiteboard)
+        board.title = "System Architecture"
+        let hits = NoteSearch.filter([board], query: "arch")
+        XCTAssertEqual(hits.count, 1)
+    }
+
+    func testDisplayTitleForWhiteboardsAndNotes() {
+        let namedBoard = Note(content: "Empty whiteboard (no elements).", positionX: 0, positionY: 0, kind: .whiteboard)
+        namedBoard.title = "  Roadmap  "
+        XCTAssertEqual(NoteSearch.displayTitle(for: namedBoard), "Roadmap")
+
+        let unnamedBoard = Note(content: "Empty whiteboard (no elements).", positionX: 0, positionY: 0, kind: .whiteboard)
+        XCTAssertEqual(NoteSearch.displayTitle(for: unnamedBoard), "Whiteboard")
+
+        let textNote = note("Erste Zeile\nZweite")
+        XCTAssertEqual(NoteSearch.displayTitle(for: textNote), "Erste Zeile")
+    }
 }

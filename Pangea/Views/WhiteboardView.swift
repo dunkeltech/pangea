@@ -79,12 +79,19 @@ enum AlignmentSnapping {
     }
 }
 
+/// Snapshot of the whiteboard state captured for undo/redo.
+struct WhiteboardSnapshot: Equatable {
+    var diagram: Diagram
+    var selectedNodes: Set<UUID>
+    var selectedEdges: Set<UUID>
+}
+
 /// Holds all mutable whiteboard state. Zoom and pan are owned by an AppKit
 /// `NSScrollView` (magnification + scrolling); this model just mirrors the
 /// current magnification and visible rect for the toolbar and minimap. All node
 /// and edge coordinates are in unscaled *document* space.
 @MainActor
-final class WhiteboardModel: ObservableObject {
+final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     @Published var diagram: Diagram
     @Published var selectedNodes: Set<UUID> = []
     @Published var selectedEdges: Set<UUID> = []
@@ -99,6 +106,8 @@ final class WhiteboardModel: ObservableObject {
     /// Mirrored from the scroll view for the "%" label and minimap.
     @Published var magnification: CGFloat = 1
     @Published var visibleRect: CGRect = .zero
+    @Published private(set) var canUndo = false
+    @Published private(set) var canRedo = false
 
     /// Minimum canvas size; the document grows beyond this to always contain the
     /// content (plus a margin) so nothing gets clipped when dragged outward.
@@ -116,6 +125,7 @@ final class WhiteboardModel: ObservableObject {
         return CGSize(width: width, height: height)
     }
     weak var scrollView: NSScrollView?
+    weak var canvasView: NSView?
 
     /// While the user drags/edits, don't clobber local state with a model reload.
     var isInteracting = false
@@ -128,6 +138,15 @@ final class WhiteboardModel: ObservableObject {
     private var dragOrigins: [UUID: CGPoint] = [:]
     private var resizeOrigins: [UUID: CGSize] = [:]
     private var edgeCurveOrigins: [UUID: CGVector] = [:]
+
+    static let maxHistory = 100
+    private var undoStack: [WhiteboardSnapshot] = []
+    private var redoStack: [WhiteboardSnapshot] = []
+    private var dragBeforeSnapshot: WhiteboardSnapshot?
+    private var resizeBeforeSnapshot: WhiteboardSnapshot?
+    private var edgeCurveBeforeSnapshot: WhiteboardSnapshot?
+    private var editBeforeSnapshot: WhiteboardSnapshot?
+    private var colorBeforeSnapshot: WhiteboardSnapshot?
 
     static let minMagnification: CGFloat = 0.25
     static let maxMagnification: CGFloat = 4.0
@@ -144,18 +163,127 @@ final class WhiteboardModel: ObservableObject {
         // Mirror a text summary into `content` so the whiteboard is embeddable /
         // searchable (RAG + full-text) — only when it actually changed, so pure
         // position drags don't churn embeddings.
-        let summary = DiagramText.describe(diagram)
-        let contentChanged = note.content != summary
-        if contentChanged { note.content = summary }
+        syncContentSummary()
         note.updatedAt = Date()
         try? modelContext?.save()
-        if contentChanged { onContentChanged?() }
+    }
+
+    func updateTitle(_ rawTitle: String) {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard note.title != trimmed else { return }
+        note.title = trimmed
+        syncContentSummary()
+        note.updatedAt = Date()
+        try? modelContext?.save()
+    }
+
+    func describeDiagram() -> String {
+        DiagramText.describe(diagram, title: note.whiteboardTitle)
+    }
+
+    private func syncContentSummary() {
+        let summary = describeDiagram()
+        guard note.content != summary else { return }
+        note.content = summary
+        onContentChanged?()
     }
 
     func reloadFromModel() {
         guard !isInteracting else { return }
         let incoming = DiagramStore.decode(note.diagramData)
         if incoming != diagram { diagram = incoming }
+    }
+
+    // MARK: - Undo / Redo
+
+    private func currentSnapshot() -> WhiteboardSnapshot {
+        WhiteboardSnapshot(diagram: diagram, selectedNodes: selectedNodes, selectedEdges: selectedEdges)
+    }
+
+    private func syncUndoState() {
+        canUndo = !undoStack.isEmpty
+        canRedo = !redoStack.isEmpty
+    }
+
+    private func recordUndo(from before: WhiteboardSnapshot) {
+        guard before.diagram != diagram else { return }
+        undoStack.append(before)
+        if undoStack.count > Self.maxHistory {
+            undoStack.removeFirst(undoStack.count - Self.maxHistory)
+        }
+        redoStack.removeAll()
+        syncUndoState()
+    }
+
+    private func performUndoableMutation(_ mutate: () -> Void) {
+        if editingNodeID != nil { endEditing() }
+        let before = currentSnapshot()
+        mutate()
+        recordUndo(from: before)
+    }
+
+    private func commitPendingEdits() {
+        if editingNodeID != nil { endEditing() }
+        if colorBeforeSnapshot != nil { endColorEdit() }
+    }
+
+    func beginColorEdit() {
+        if colorBeforeSnapshot == nil {
+            colorBeforeSnapshot = currentSnapshot()
+        }
+    }
+
+    func endColorEdit() {
+        guard let before = colorBeforeSnapshot else { return }
+        colorBeforeSnapshot = nil
+        recordUndo(from: before)
+    }
+
+    func undo() {
+        commitPendingEdits()
+        guard let target = undoStack.popLast() else { return }
+        redoStack.append(currentSnapshot())
+        applySnapshot(target)
+    }
+
+    func redo() {
+        commitPendingEdits()
+        guard let target = redoStack.popLast() else { return }
+        undoStack.append(currentSnapshot())
+        if undoStack.count > Self.maxHistory {
+            undoStack.removeFirst(undoStack.count - Self.maxHistory)
+        }
+        applySnapshot(target)
+    }
+
+    private func applySnapshot(_ snapshot: WhiteboardSnapshot) {
+        diagram = snapshot.diagram
+        selectedNodes = snapshot.selectedNodes
+        selectedEdges = snapshot.selectedEdges
+        editingNodeID = nil
+        interactingNodeID = nil
+        marquee = nil
+        guides = []
+        draft = nil
+        dragOrigins = [:]
+        resizeOrigins = [:]
+        edgeCurveOrigins = [:]
+        dragBeforeSnapshot = nil
+        resizeBeforeSnapshot = nil
+        edgeCurveBeforeSnapshot = nil
+        editBeforeSnapshot = nil
+        colorBeforeSnapshot = nil
+        isInteracting = false
+        syncUndoState()
+        persist()
+        focusCanvasIfKey()
+    }
+
+    func focusCanvasIfKey() {
+        guard let canvasView, let window = canvasView.window, window.isKeyWindow else { return }
+        if window.firstResponder !== canvasView {
+            window.makeFirstResponder(canvasView)
+        }
     }
 
     /// The point at the centre of the currently visible area (document coords).
@@ -178,8 +306,11 @@ final class WhiteboardModel: ObservableObject {
             text: "",
             colorHex: colorHex ?? (shape == .text ? "#000000" : "#FFFFFF")
         )
-        diagram.nodes.append(node)
-        selectOnly(node: node.id)
+        performUndoableMutation {
+            diagram.nodes.append(node)
+            selectOnly(node: node.id)
+        }
+        editBeforeSnapshot = currentSnapshot()
         editingNodeID = node.id
         persist()
     }
@@ -208,8 +339,11 @@ final class WhiteboardModel: ObservableObject {
         )
         node.borderColorHex = "#C7C7CC"
         node.borderWidth = 1
-        diagram.nodes.append(node)
-        selectOnly(node: node.id)
+        performUndoableMutation {
+            diagram.nodes.append(node)
+            selectOnly(node: node.id)
+        }
+        editBeforeSnapshot = currentSnapshot()
         editingNodeID = node.id
         persist()
     }
@@ -228,8 +362,10 @@ final class WhiteboardModel: ObservableObject {
             text: text.trimmingCharacters(in: .whitespacesAndNewlines),
             colorHex: "#FFFFFF"
         )
-        diagram.nodes.append(node)
-        selectOnly(node: node.id)
+        performUndoableMutation {
+            diagram.nodes.append(node)
+            selectOnly(node: node.id)
+        }
         persist()
     }
 
@@ -251,8 +387,10 @@ final class WhiteboardModel: ObservableObject {
             colorHex: "#FFFFFF"
         )
         node.imageData = data
-        diagram.nodes.append(node)
-        selectOnly(node: node.id)
+        performUndoableMutation {
+            diagram.nodes.append(node)
+            selectOnly(node: node.id)
+        }
         persist()
     }
 
@@ -273,8 +411,10 @@ final class WhiteboardModel: ObservableObject {
         node.embedURL = url
         node.embedTitle = title
         node.embedText = text
-        diagram.nodes.append(node)
-        selectOnly(node: node.id)
+        performUndoableMutation {
+            diagram.nodes.append(node)
+            selectOnly(node: node.id)
+        }
         persist()
         return node.id
     }
@@ -296,8 +436,10 @@ final class WhiteboardModel: ObservableObject {
         copy.y = node.y
         copy.text = ""
         copy.groupID = nil // a Tab-duplicate is a standalone figure
-        diagram.nodes.append(copy)
-        selectOnly(node: copy.id)
+        performUndoableMutation {
+            diagram.nodes.append(copy)
+            selectOnly(node: copy.id)
+        }
         persist()
     }
 
@@ -309,8 +451,10 @@ final class WhiteboardModel: ObservableObject {
     }
 
     func setColor(_ id: UUID, _ hex: String) {
-        guard let i = index(of: id) else { return }
-        diagram.nodes[i].colorHex = hex
+        guard index(of: id) != nil else { return }
+        performUndoableMutation {
+            if let i = index(of: id) { diagram.nodes[i].colorHex = hex }
+        }
         persist()
     }
 
@@ -321,6 +465,7 @@ final class WhiteboardModel: ObservableObject {
     /// frame also carries the nodes contained in it.
     func beginGroupDrag() {
         isInteracting = true
+        dragBeforeSnapshot = currentSnapshot()
         guides = []
         dragOrigins = [:]
         var moving = selectedNodes
@@ -398,11 +543,18 @@ final class WhiteboardModel: ObservableObject {
         dragOrigins = [:]
         guides = []
         isInteracting = false
+        if let before = dragBeforeSnapshot {
+            dragBeforeSnapshot = nil
+            recordUndo(from: before)
+        }
         persist()
     }
 
     func beginResize(_ id: UUID) {
         isInteracting = true
+        if resizeBeforeSnapshot == nil {
+            resizeBeforeSnapshot = currentSnapshot()
+        }
         if resizeOrigins[id] == nil, let node = diagram.node(id) {
             resizeOrigins[id] = CGSize(width: node.width, height: node.height)
         }
@@ -426,6 +578,10 @@ final class WhiteboardModel: ObservableObject {
     func endResize(_ id: UUID) {
         resizeOrigins[id] = nil
         isInteracting = false
+        if let before = resizeBeforeSnapshot {
+            resizeBeforeSnapshot = nil
+            recordUndo(from: before)
+        }
         persist()
     }
 
@@ -442,17 +598,22 @@ final class WhiteboardModel: ObservableObject {
         guard let target = diagram.nodes.last(where: { $0.frame.contains(point) }),
               target.id != draft.from else { return }
         if !diagram.edges.contains(where: { $0.from == draft.from && $0.to == target.id }) {
-            diagram.edges.append(DiagramEdge(from: draft.from, to: target.id, hasArrow: true))
-            selectOnly(edge: diagram.edges.last!.id)
+            performUndoableMutation {
+                diagram.edges.append(DiagramEdge(from: draft.from, to: target.id, hasArrow: true))
+                selectOnly(edge: diagram.edges.last!.id)
+            }
             persist()
         }
     }
 
     /// Applies an edit to every selected edge.
-    private func mutateSelectedEdges(_ change: (inout DiagramEdge) -> Void) {
+    private func mutateSelectedEdges(recordUndo shouldRecord: Bool = true, _ change: (inout DiagramEdge) -> Void) {
+        if shouldRecord, editingNodeID != nil { endEditing() }
+        let before = shouldRecord ? currentSnapshot() : nil
         for id in selectedEdges {
             if let i = diagram.edges.firstIndex(where: { $0.id == id }) { change(&diagram.edges[i]) }
         }
+        if let before { recordUndo(from: before) }
         persist()
     }
 
@@ -461,22 +622,27 @@ final class WhiteboardModel: ObservableObject {
     }
     func setDashedForSelectedEdges(_ value: Bool) { mutateSelectedEdges { $0.dashed = value } }
     func setThicknessForSelectedEdges(_ value: Double) { mutateSelectedEdges { $0.thickness = value } }
-    func setColorForSelectedEdges(_ hex: String) { mutateSelectedEdges { $0.colorHex = hex } }
+    func setColorForSelectedEdges(_ hex: String) {
+        mutateSelectedEdges(recordUndo: colorBeforeSnapshot == nil) { $0.colorHex = hex }
+    }
 
     func setColorForSelectedNodes(_ hex: String) {
-        mutateSelectedNodes { $0.colorHex = hex }
+        mutateSelectedNodes(recordUndo: colorBeforeSnapshot == nil) { $0.colorHex = hex }
     }
     func setBorderColorForSelectedNodes(_ hex: String) {
-        mutateSelectedNodes { $0.borderColorHex = hex }
+        mutateSelectedNodes(recordUndo: colorBeforeSnapshot == nil) { $0.borderColorHex = hex }
     }
     func setBorderWidthForSelectedNodes(_ value: Double) {
         mutateSelectedNodes { $0.borderWidth = value }
     }
 
-    private func mutateSelectedNodes(_ change: (inout DiagramNode) -> Void) {
+    private func mutateSelectedNodes(recordUndo shouldRecord: Bool = true, _ change: (inout DiagramNode) -> Void) {
+        if shouldRecord, editingNodeID != nil { endEditing() }
+        let before = shouldRecord ? currentSnapshot() : nil
         for id in selectedNodes {
             if let i = index(of: id) { change(&diagram.nodes[i]) }
         }
+        if let before { recordUndo(from: before) }
         persist()
     }
 
@@ -500,6 +666,9 @@ final class WhiteboardModel: ObservableObject {
 
     func beginEdgeCurve(_ id: UUID) {
         isInteracting = true
+        if edgeCurveBeforeSnapshot == nil {
+            edgeCurveBeforeSnapshot = currentSnapshot()
+        }
         if edgeCurveOrigins[id] == nil, let e = diagram.edges.first(where: { $0.id == id }) {
             edgeCurveOrigins[id] = CGVector(dx: e.curveDX ?? 0, dy: e.curveDY ?? 0)
         }
@@ -514,6 +683,10 @@ final class WhiteboardModel: ObservableObject {
     func endEdgeCurve(_ id: UUID) {
         edgeCurveOrigins[id] = nil
         isInteracting = false
+        if let before = edgeCurveBeforeSnapshot {
+            edgeCurveBeforeSnapshot = nil
+            recordUndo(from: before)
+        }
         persist()
     }
 
@@ -648,7 +821,9 @@ final class WhiteboardModel: ObservableObject {
     func groupSelection() {
         guard canGroup else { return }
         let gid = UUID()
-        for id in selectedNodes { if let i = index(of: id) { diagram.nodes[i].groupID = gid } }
+        performUndoableMutation {
+            for id in selectedNodes { if let i = index(of: id) { diagram.nodes[i].groupID = gid } }
+        }
         objectWillChange.send()
         persist()
     }
@@ -656,8 +831,10 @@ final class WhiteboardModel: ObservableObject {
     /// Removes grouping from the selected nodes.
     func ungroupSelection() {
         var changed = false
-        for id in selectedNodes where diagram.node(id)?.groupID != nil {
-            if let i = index(of: id) { diagram.nodes[i].groupID = nil; changed = true }
+        performUndoableMutation {
+            for id in selectedNodes where diagram.node(id)?.groupID != nil {
+                if let i = index(of: id) { diagram.nodes[i].groupID = nil; changed = true }
+            }
         }
         if changed { objectWillChange.send(); persist() }
     }
@@ -686,11 +863,28 @@ final class WhiteboardModel: ObservableObject {
         selectOnly(node: id)
         // Image/embed nodes have no editable text.
         guard let node = diagram.node(id), !node.isImage, !node.isEmbed else { return }
+        editBeforeSnapshot = currentSnapshot()
         editingNodeID = id
     }
+
+    /// Starts inline editing by replacing existing text with the first typed
+    /// character, capturing the pre-edit snapshot beforehand so undo restores
+    /// the original label.
+    func beginTypeToEdit(_ id: UUID, initialText: String) {
+        selectOnly(node: id)
+        guard let i = index(of: id), !diagram.nodes[i].isImage, !diagram.nodes[i].isEmbed else { return }
+        editBeforeSnapshot = currentSnapshot()
+        diagram.nodes[i].text = initialText
+        editingNodeID = id
+    }
+
     func endEditing() {
         guard editingNodeID != nil else { return }
         editingNodeID = nil
+        if let before = editBeforeSnapshot {
+            editBeforeSnapshot = nil
+            recordUndo(from: before)
+        }
         persist()
     }
 
@@ -705,17 +899,19 @@ final class WhiteboardModel: ObservableObject {
 
     func deleteSelection() {
         guard hasSelection else { return }
-        let nodes = selectedNodes
-        let deletedFrames = Set(diagram.nodes.filter { nodes.contains($0.id) && $0.isFrame }.map(\.id))
-        diagram.nodes.removeAll { nodes.contains($0.id) }
-        diagram.edges.removeAll { nodes.contains($0.from) || nodes.contains($0.to) || selectedEdges.contains($0.id) }
-        // Orphan any nodes that belonged to a deleted frame.
-        if !deletedFrames.isEmpty {
-            for i in diagram.nodes.indices where diagram.nodes[i].frameID.map(deletedFrames.contains) == true {
-                diagram.nodes[i].frameID = nil
+        performUndoableMutation {
+            let nodes = selectedNodes
+            let deletedFrames = Set(diagram.nodes.filter { nodes.contains($0.id) && $0.isFrame }.map(\.id))
+            diagram.nodes.removeAll { nodes.contains($0.id) }
+            diagram.edges.removeAll { nodes.contains($0.from) || nodes.contains($0.to) || selectedEdges.contains($0.id) }
+            // Orphan any nodes that belonged to a deleted frame.
+            if !deletedFrames.isEmpty {
+                for i in diagram.nodes.indices where diagram.nodes[i].frameID.map(deletedFrames.contains) == true {
+                    diagram.nodes[i].frameID = nil
+                }
             }
+            clearSelection()
         }
-        clearSelection()
         persist()
     }
 
@@ -772,11 +968,13 @@ final class WhiteboardModel: ObservableObject {
             edge.id = UUID(); edge.from = from; edge.to = to
             newEdges.append(edge)
         }
-        diagram.nodes.append(contentsOf: newNodes)
-        diagram.edges.append(contentsOf: newEdges)
-        selectedNodes = Set(newNodes.map(\.id))
-        selectedEdges = Set(newEdges.map(\.id))
-        editingNodeID = nil
+        performUndoableMutation {
+            diagram.nodes.append(contentsOf: newNodes)
+            diagram.edges.append(contentsOf: newEdges)
+            selectedNodes = Set(newNodes.map(\.id))
+            selectedEdges = Set(newEdges.map(\.id))
+            editingNodeID = nil
+        }
         // Cascade so a repeated paste doesn't stack exactly.
         Self.clipboard = Diagram(
             nodes: fragment.nodes.map { var n = $0; n.x += 24; n.y += 24; return n },
@@ -926,7 +1124,7 @@ private struct MiroBoardPickerSheet: View {
 
 /// The whiteboard editing surface for a diagram note.
 struct WhiteboardView: View {
-    let note: Note
+    @Bindable var note: Note
     /// Re-embeds the note when the diagram's text summary changes (search/RAG).
     var onContentChanged: () -> Void = {}
     /// Opens the KI-Recherche for this whiteboard, supplying the diagram as text
@@ -946,6 +1144,10 @@ struct WhiteboardView: View {
     @State private var exportRequest: ExportRequest?
     @State private var showEmbedPrompt = false
     @State private var embedURLInput = ""
+    @State private var isEditingTitle = false
+    @State private var titleDraft = ""
+    @State private var isHoveringTitle = false
+    @FocusState private var titleFieldFocused: Bool
 
     init(note: Note,
          onContentChanged: @escaping () -> Void = {},
@@ -958,6 +1160,8 @@ struct WhiteboardView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            titleBar
+            Divider()
             toolbar
             Divider()
             canvas
@@ -1039,7 +1243,7 @@ struct WhiteboardView: View {
 
     private func openAssistant() {
         onOpenAssistant?(
-            { [weak model] in model.map { DiagramText.describe($0.diagram) } ?? "" },
+            { [weak model] in model?.describeDiagram() ?? "" },
             { [weak model] text in model?.addTextNode(text) }
         )
     }
@@ -1103,6 +1307,71 @@ struct WhiteboardView: View {
         }
     }
 
+    // MARK: - Title bar
+
+    private var titleBar: some View {
+        HStack(spacing: 6) {
+            if isEditingTitle {
+                TextField(String(localized: "Untitled whiteboard"), text: $titleDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 16, weight: .semibold))
+                    .focused($titleFieldFocused)
+                    .onSubmit { commitTitleEdit() }
+                    .onExitCommand { cancelTitleEdit() }
+                    .onChange(of: titleFieldFocused) { wasFocused, isFocused in
+                        if wasFocused && !isFocused && isEditingTitle {
+                            commitTitleEdit()
+                        }
+                    }
+            } else {
+                HStack(spacing: 6) {
+                    Text(note.whiteboardTitle ?? String(localized: "Untitled whiteboard"))
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(note.whiteboardTitle == nil ? .secondary : .primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if isHoveringTitle {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onHover { isHoveringTitle = $0 }
+                .onTapGesture { beginTitleEdit() }
+                .help("Rename whiteboard")
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(WindowDragHandle())
+        .background(.ultraThinMaterial)
+    }
+
+    private func beginTitleEdit() {
+        titleDraft = note.title
+        isEditingTitle = true
+        DispatchQueue.main.async {
+            titleFieldFocused = true
+        }
+    }
+
+    private func commitTitleEdit() {
+        guard isEditingTitle else { return }
+        isEditingTitle = false
+        titleFieldFocused = false
+        model.updateTitle(titleDraft)
+    }
+
+    private func cancelTitleEdit() {
+        isEditingTitle = false
+        titleFieldFocused = false
+        titleDraft = note.title
+    }
+
     // MARK: - Toolbar
 
     private var toolbar: some View {
@@ -1119,6 +1388,21 @@ struct WhiteboardView: View {
                 .help("Add frame (title + container)")
             Button { showEmbedPrompt = true } label: { Label("Google Doc", systemImage: "doc.richtext") }
                 .help("Embed Google Doc/Sheet")
+
+            Divider().frame(height: 14)
+
+            Button {
+                colorTarget = nil
+                model.undo()
+            } label: { Image(systemName: "arrow.uturn.backward") }
+            .disabled(!model.canUndo)
+            .help("Undo (⌘Z)")
+            Button {
+                colorTarget = nil
+                model.redo()
+            } label: { Image(systemName: "arrow.uturn.forward") }
+            .disabled(!model.canRedo)
+            .help("Redo (⌘⇧Z)")
 
             Divider().frame(height: 14)
 
@@ -1247,6 +1531,13 @@ struct WhiteboardView: View {
             .popover(item: $colorTarget, arrowEdge: .top) { target in
                 NodeColorPopover(hex: colorBinding(for: target))
             }
+            .onChange(of: colorTarget) { _, newValue in
+                if newValue != nil {
+                    model.beginColorEdit()
+                } else {
+                    model.endColorEdit()
+                }
+            }
     }
 
     private func colorBinding(for target: ColorTarget) -> Binding<String> {
@@ -1361,6 +1652,7 @@ private struct DiagramScrollView: NSViewRepresentable {
         scrollView.documentView = canvas
 
         model.scrollView = scrollView
+        model.canvasView = canvas
         context.coordinator.scrollView = scrollView
         NotificationCenter.default.addObserver(
             context.coordinator, selector: #selector(Coordinator.viewChanged),
@@ -1432,7 +1724,7 @@ private final class ZoomingScrollView: NSScrollView {
 /// document coordinates — SwiftUI gestures inside a magnified scroll view are
 /// imprecise, so we don't use them. The wheel is left to bubble to the scroll
 /// view for zooming. Text-editing keyboard focus is driven programmatically.
-private final class DiagramCanvasView: NSView {
+private final class DiagramCanvasView: NSView, NSMenuItemValidation {
     weak var model: WhiteboardModel?
     var requestColor: (() -> Void)?
     private let hosting: NSHostingView<DiagramContent>
@@ -1462,6 +1754,33 @@ private final class DiagramCanvasView: NSView {
     override func layout() { super.layout(); hosting.frame = bounds }
     func update(rootView: DiagramContent) { hosting.rootView = rootView }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let noteWindow = window as? NoteWindow {
+            noteWindow.whiteboardUndoHandler = model
+        }
+    }
+
+    @objc func undo(_ sender: Any?) {
+        model?.undo()
+    }
+
+    @objc func redo(_ sender: Any?) {
+        model?.redo()
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard let model else { return false }
+        switch menuItem.action {
+        case Selector(("undo:")):
+            return model.canUndo
+        case Selector(("redo:")):
+            return model.canRedo
+        default:
+            return true
+        }
+    }
+
     override func keyDown(with event: NSEvent) {
         guard let model else { super.keyDown(with: event); return }
         switch event.keyCode {
@@ -1480,8 +1799,7 @@ private final class DiagramCanvasView: NSView {
         // replacing any existing text with the typed character.
         if model.editingNodeID == nil, let id = model.singleNode,
            let node = model.diagram.node(id), !node.isImage, isTextInput(event) {
-            model.setText(id, event.characters ?? "")
-            model.beginEditing(id)
+            model.beginTypeToEdit(id, initialText: event.characters ?? "")
             return
         }
         super.keyDown(with: event)

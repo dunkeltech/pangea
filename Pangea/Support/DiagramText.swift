@@ -10,15 +10,21 @@ import Foundation
 /// (no state) and used both as assistant context and as the note's searchable
 /// `content` mirror for RAG/search.
 enum DiagramText {
-    static func describe(_ diagram: Diagram) -> String {
+    static func describe(_ diagram: Diagram, title: String? = nil) -> String {
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTitle = cleanTitle?.isEmpty == false
+        let titlePrefix = hasTitle ? " “\(cleanTitle!)”" : ""
+
         let elements = diagram.nodes.filter { !$0.isFrame }
         let frames = diagram.nodes.filter { $0.isFrame }
         guard !elements.isEmpty || !frames.isEmpty else {
-            return "Empty whiteboard (no elements)."
+            return hasTitle
+                ? "Empty whiteboard “\(cleanTitle!)” (no elements)."
+                : "Empty whiteboard (no elements)."
         }
 
         var lines: [String] = []
-        lines.append("Whiteboard with \(count(elements.count, "element", "elements")) "
+        lines.append("Whiteboard\(titlePrefix) with \(count(elements.count, "element", "elements")) "
                      + "and \(count(diagram.edges.count, "connection", "connections")).")
 
         if !frames.isEmpty {

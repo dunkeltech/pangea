@@ -75,4 +75,13 @@ final class OverviewFilterTests: XCTestCase {
         let result = OverviewFilter.notes([a, b], scope: .all, query: "  ", tags: [])
         XCTAssertEqual(result.count, 2)
     }
+
+    func testTextQueryMatchesWhiteboardTitle() {
+        let board = Note(content: "Empty whiteboard (no elements).", positionX: 0, positionY: 0, kind: .whiteboard)
+        board.title = "Q4 Planning"
+        let other = Note(content: "Empty whiteboard (no elements).", positionX: 0, positionY: 0, kind: .whiteboard)
+        other.title = "Design"
+        let result = OverviewFilter.notes([board, other], scope: .all, query: "plan", tags: [])
+        XCTAssertEqual(result.map(\.title), ["Q4 Planning"])
+    }
 }
