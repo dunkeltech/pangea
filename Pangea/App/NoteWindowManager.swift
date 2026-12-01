@@ -139,6 +139,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             onContentChanged: { [weak self] in self?.onNoteContentChanged?(note) },
             onPinToggled: { [weak self] in self?.applyPinLevel(for: note.id) },
             onHide: { [weak self] in self?.hideNote(id: note.id) },
+            onHideOthers: { [weak self] in self?.hideOthers(except: note.id) },
             onOpenAssistant: { [weak self] in self?.onOpenAssistant?(note, controller) },
             onOpenWhiteboardAssistant: { [weak self] context, insertNode in
                 self?.onOpenWhiteboardAssistant?(note, context, insertNode)
@@ -283,6 +284,19 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     func hideAll() {
         overviewSuppression.clearAll()
         for window in windows.values { fadeOut(window) }
+    }
+
+    /// Temporarily hides every note/whiteboard window except `activeID`
+    /// (does not change per-note `isHidden` or group visibility).
+    func hideOthers(except activeID: UUID) {
+        for id in NoteVisibility.windowIDsToHide(from: windows.keys, keeping: activeID) {
+            overviewSuppression.clear(id)
+            if let window = windows[id] { fadeOut(window) }
+        }
+        if let activeWindow = windows[activeID] {
+            fadeIn(activeWindow)
+            activeWindow.makeKeyAndOrderFront(nil)
+        }
     }
 
     /// Re-shows every note that should be visible (respects per-note hide +

@@ -13,6 +13,11 @@ enum NoteVisibility {
         guard let groupID = note.groupID else { return true }
         return groups.first { $0.id == groupID }?.isVisible ?? true
     }
+
+    /// Returns all window IDs to temporarily hide when isolating `activeID`.
+    static func windowIDsToHide(from ids: some Sequence<UUID>, keeping activeID: UUID) -> [UUID] {
+        ids.filter { $0 != activeID }
+    }
 }
 
 /// Tracks note window IDs temporarily suppressed while the Overview window is

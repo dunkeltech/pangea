@@ -45,4 +45,23 @@ final class GroupsTests: XCTestCase {
         note.groupID = group.id
         XCTAssertFalse(NoteVisibility.isVisible(note: note, groups: [group]))
     }
+
+    func testWindowIDsToHideExcludesOnlyActiveID() {
+        let active = UUID()
+        let otherNote = UUID()
+        let otherWhiteboard = UUID()
+
+        let toHide = NoteVisibility.windowIDsToHide(
+            from: [active, otherNote, otherWhiteboard],
+            keeping: active
+        )
+
+        XCTAssertEqual(Set(toHide), [otherNote, otherWhiteboard])
+        XCTAssertFalse(toHide.contains(active))
+    }
+
+    func testWindowIDsToHideReturnsEmptyWhenOnlyActiveExists() {
+        let active = UUID()
+        XCTAssertTrue(NoteVisibility.windowIDsToHide(from: [active], keeping: active).isEmpty)
+    }
 }

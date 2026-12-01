@@ -16,6 +16,8 @@ struct NoteView: View {
     var onPinToggled: () -> Void
     /// Hides ("closes") the note without deleting it.
     var onHide: () -> Void
+    /// Hides all other notes/whiteboards in the free view except this one (`nil` in overview).
+    var onHideOthers: (() -> Void)? = nil
     /// Opens the note-scoped KI research assistant.
     var onOpenAssistant: () -> Void
     /// Opens the KI research assistant for a whiteboard, with a diagram-text
@@ -167,6 +169,9 @@ struct NoteView: View {
 
             Spacer(minLength: 2)
 
+            if let onHideOthers {
+                iconButton("rectangle.on.rectangle.slash", String(localized: "Hide other notes"), action: onHideOthers)
+            }
             iconButton("eye.slash", "Hide", action: onHide)
             iconButton("trash", "Delete", action: onClose)
         }
