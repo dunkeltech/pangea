@@ -19,6 +19,10 @@ final class OverviewWindowController: NSObject, NSWindowDelegate {
     private let googleDocs: GoogleDocService
     private let actions: OverviewActions
     private var window: NSWindow?
+    private var lastReportedVisibility = false
+
+    /// Called whenever the overview window transitions between hidden/closed and visible.
+    var onVisibilityChanged: ((Bool) -> Void)?
 
     init(
         modelContainer: ModelContainer,
@@ -44,6 +48,7 @@ final class OverviewWindowController: NSObject, NSWindowDelegate {
     func toggle() {
         if let window, window.isVisible {
             window.orderOut(nil)
+            reportVisibility(false)
         } else {
             open()
         }
@@ -51,8 +56,12 @@ final class OverviewWindowController: NSObject, NSWindowDelegate {
 
     func open() {
         if let window {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            reportVisibility(true)
             return
         }
 
@@ -75,9 +84,31 @@ final class OverviewWindowController: NSObject, NSWindowDelegate {
 
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        reportVisibility(true)
     }
 
     func windowWillClose(_ notification: Notification) {
-        if (notification.object as? NSWindow) === window { window = nil }
+        if (notification.object as? NSWindow) === window {
+            window = nil
+            reportVisibility(false)
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        if (notification.object as? NSWindow) === window {
+            reportVisibility(false)
+        }
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        if (notification.object as? NSWindow) === window {
+            reportVisibility(true)
+        }
+    }
+
+    private func reportVisibility(_ visible: Bool) {
+        guard lastReportedVisibility != visible else { return }
+        lastReportedVisibility = visible
+        onVisibilityChanged?(visible)
     }
 }

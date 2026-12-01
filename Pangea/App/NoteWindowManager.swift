@@ -20,6 +20,9 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     private var windows: [UUID: NoteWindow] = [:]
     private var notes: [UUID: Note] = [:]
     private var controllers: [UUID: RichTextController] = [:]
+    private var overviewSuppression = OverviewWindowSuppression()
+    private var fadeGenerations: [ObjectIdentifier: Int] = [:]
+    private var fadingOutWindows: Set<ObjectIdentifier> = []
 
     /// Hook invoked when a note's text changes (wired to the embedding service).
     var onNoteContentChanged: ((Note) -> Void)?
@@ -54,13 +57,13 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     /// Creates a new note near the screen centre (cascaded) and shows it.
     @discardableResult
-    func createNote() -> Note {
-        createNote(content: "")
+    func createNote(revealWindow: Bool = true) -> Note {
+        createNote(content: "", revealWindow: revealWindow)
     }
 
     /// Creates a new note with the given content (e.g. from an AI answer) and shows it.
     @discardableResult
-    func createNote(content: String) -> Note {
+    func createNote(content: String, revealWindow: Bool = true) -> Note {
         let frame = cascadedFrame()
         let note = Note(
             content: content,
@@ -71,9 +74,11 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         )
         modelContext.insert(note)
         try? modelContext.save()
-        openWindow(for: note)
-        windows[note.id]?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        openWindow(for: note, revealWindow: revealWindow)
+        if revealWindow && !overviewSuppression.isActive {
+            windows[note.id]?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         return note
     }
 
@@ -85,7 +90,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     /// Creates a new whiteboard (diagram) note and shows it.
     @discardableResult
-    func createWhiteboard() -> Note {
+    func createWhiteboard(revealWindow: Bool = true) -> Note {
         let frame = cascadedFrame(size: Note.defaultWhiteboardSize)
         let note = Note(
             positionX: frame.origin.x,
@@ -96,17 +101,21 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         )
         modelContext.insert(note)
         try? modelContext.save()
-        openWindow(for: note)
-        windows[note.id]?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        openWindow(for: note, revealWindow: revealWindow)
+        if revealWindow && !overviewSuppression.isActive {
+            windows[note.id]?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         return note
     }
 
     // MARK: - Window creation
 
-    private func openWindow(for note: Note) {
+    private func openWindow(for note: Note, revealWindow: Bool = true) {
         guard windows[note.id] == nil else {
-            windows[note.id]?.makeKeyAndOrderFront(nil)
+            if revealWindow && !overviewSuppression.isActive {
+                windows[note.id]?.makeKeyAndOrderFront(nil)
+            }
             return
         }
 
@@ -146,7 +155,11 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         notes[note.id] = note
         window.level = note.isPinned ? .floating : .normal
         if isNoteVisible(note) {
-            window.orderFront(nil)
+            if overviewSuppression.isActive || !revealWindow {
+                overviewSuppression.setEligible(true, for: note.id)
+            } else {
+                window.orderFront(nil)
+            }
         }
     }
 
@@ -159,7 +172,11 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     // MARK: - Delete
 
     func deleteNote(id: UUID) {
+        overviewSuppression.clear(id)
         if let window = windows[id] {
+            let key = ObjectIdentifier(window)
+            fadingOutWindows.remove(key)
+            fadeGenerations.removeValue(forKey: key)
             window.delegate = nil
             window.close()
             windows[id] = nil
@@ -204,7 +221,13 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         try? modelContext.save()
         for (id, window) in windows {
             guard let note = notes[id], note.groupID == group.id else { continue }
-            visible ? fadeIn(window) : fadeOut(window)
+            let shouldShow = visible && !note.isHidden
+            if overviewSuppression.isActive {
+                overviewSuppression.setEligible(shouldShow, for: id)
+                if !shouldShow { fadeOut(window) }
+            } else {
+                shouldShow ? fadeIn(window) : fadeOut(window)
+            }
         }
     }
 
@@ -215,6 +238,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             note.isHidden = false
             try? modelContext.save()
         }
+        overviewSuppression.clear(id)
         fadeIn(window)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -226,6 +250,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         note.isHidden = true
         note.updatedAt = Date()
         try? modelContext.save()
+        overviewSuppression.clear(id)
         fadeOut(window)
     }
 
@@ -234,7 +259,11 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         guard let note = notes[id] else { return }
         note.isHidden = false
         try? modelContext.save()
-        reveal(noteID: id)
+        if overviewSuppression.isActive {
+            refreshVisibility(for: id)
+        } else {
+            reveal(noteID: id)
+        }
     }
 
     /// Currently hidden notes, for the "reopen" menu.
@@ -246,22 +275,54 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     /// Temporarily hides every note window (does not change per-note state).
     func hideAll() {
+        overviewSuppression.clearAll()
         for window in windows.values { fadeOut(window) }
     }
 
     /// Re-shows every note that should be visible (respects per-note hide +
     /// group visibility). Notes are pulled onto the *current* Space.
     func showAll() {
-        NSApp.activate(ignoringOtherApps: true)
         let groups = allGroups()
+        if overviewSuppression.isActive {
+            for (id, note) in notes where NoteVisibility.isVisible(note: note, groups: groups) {
+                overviewSuppression.setEligible(true, for: id)
+            }
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
         for (id, window) in windows {
             guard let note = notes[id], NoteVisibility.isVisible(note: note, groups: groups) else { continue }
             fadeInOnActiveSpace(window)
         }
     }
 
+    /// Hides all individual note/whiteboard windows while the Overview is open,
+    /// and restores previously visible windows once the Overview closes.
+    func setOverviewVisible(_ visible: Bool) {
+        if visible {
+            let visibleIDs = windows.compactMap { id, window in
+                (window.isVisible && !fadingOutWindows.contains(ObjectIdentifier(window))) ? id : nil
+            }
+            guard overviewSuppression.begin(visibleNoteIDs: visibleIDs) else { return }
+            for id in visibleIDs {
+                if let window = windows[id] { fadeOut(window) }
+            }
+        } else {
+            let idsToRestore = overviewSuppression.end()
+            guard !idsToRestore.isEmpty else { return }
+            let groups = allGroups()
+            for id in idsToRestore {
+                guard let window = windows[id],
+                      let note = notes[id],
+                      NoteVisibility.isVisible(note: note, groups: groups) else { continue }
+                fadeIn(window)
+            }
+        }
+    }
+
     /// Brings all visible note windows to the front (e.g. on Dock icon click).
     func bringAllToFront() {
+        guard !overviewSuppression.isActive else { return }
         NSApp.activate(ignoringOtherApps: true)
         let groups = allGroups()
         var keyWindow: NSWindow?
@@ -276,7 +337,13 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     /// Re-evaluates a single note's window visibility (after a group change).
     func refreshVisibility(for id: UUID) {
         guard let window = windows[id], let note = notes[id] else { return }
-        isNoteVisible(note) ? fadeIn(window) : fadeOut(window)
+        let visible = isNoteVisible(note)
+        if overviewSuppression.isActive {
+            overviewSuppression.setEligible(visible, for: id)
+            if !visible { fadeOut(window) }
+        } else {
+            visible ? fadeIn(window) : fadeOut(window)
+        }
     }
 
     private func isNoteVisible(_ note: Note) -> Bool {
@@ -285,8 +352,18 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     // MARK: - Fade animations
 
+    private func nextFadeGeneration(for window: NSWindow) -> Int {
+        let key = ObjectIdentifier(window)
+        let next = (fadeGenerations[key] ?? 0) + 1
+        fadeGenerations[key] = next
+        return next
+    }
+
     private func fadeIn(_ window: NSWindow) {
-        guard !window.isVisible || window.alphaValue < 1 else { return }
+        let key = ObjectIdentifier(window)
+        let isFadingOut = fadingOutWindows.remove(key) != nil
+        guard !window.isVisible || window.alphaValue < 1 || isFadingOut else { return }
+        _ = nextFadeGeneration(for: window)
         window.alphaValue = 0
         window.orderFront(nil)
         NSAnimationContext.runAnimationGroup { context in
@@ -299,6 +376,9 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     /// last visible). Briefly joins all Spaces to get pulled to the current one,
     /// then pins back to normal so it stays put.
     private func fadeInOnActiveSpace(_ window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        fadingOutWindows.remove(key)
+        _ = nextFadeGeneration(for: window)
         let original = window.collectionBehavior
         window.collectionBehavior.insert(.canJoinAllSpaces)
         window.alphaValue = 0
@@ -315,12 +395,17 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     private func fadeOut(_ window: NSWindow) {
         guard window.isVisible else { return }
+        let key = ObjectIdentifier(window)
+        let generation = nextFadeGeneration(for: window)
+        fadingOutWindows.insert(key)
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.2
             window.animator().alphaValue = 0
-        }, completionHandler: {
+        }, completionHandler: { [weak self] in
             // Completion fires on the main thread; hop back onto the actor.
             MainActor.assumeIsolated {
+                guard let self, self.fadeGenerations[key] == generation else { return }
+                self.fadingOutWindows.remove(key)
                 window.orderOut(nil)
                 window.alphaValue = 1
             }

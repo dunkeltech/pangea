@@ -131,8 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             miroExport: miroExport,
             googleDocs: googleDocs,
             actions: OverviewActions(
-                newNote: { manager.createNote() },
-                newWhiteboard: { manager.createWhiteboard() },
+                newNote: { manager.createNote(revealWindow: false) },
+                newWhiteboard: { manager.createWhiteboard(revealWindow: false) },
                 reveal: { manager.reveal(noteID: $0) },
                 hide: { manager.hideNote(id: $0) },
                 show: { manager.showNote(id: $0) },
@@ -143,6 +143,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 openAssistant: { manager.openAssistant(for: $0, controller: $1) }
             )
         )
+        overviewController.onVisibilityChanged = { visible in
+            manager.setOverviewVisible(visible)
+        }
 
         searchController = SearchWindowController(modelContainer: modelContainer) { [weak self] id in
             self?.windowManager.reveal(noteID: id)
@@ -220,9 +223,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowManager.restoreAllNotes()
     }
 
-    /// Dock icon clicked (with or without visible windows): bring notes forward.
+    /// Dock icon clicked (with or without visible windows): bring notes forward,
+    /// or focus the overview when it is open.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        windowManager?.bringAllToFront()
+        if overviewController?.isVisible == true {
+            overviewController.open()
+        } else {
+            windowManager?.bringAllToFront()
+        }
         return true
 
         // First launch: give the user a starting note so the app isn't invisible.
