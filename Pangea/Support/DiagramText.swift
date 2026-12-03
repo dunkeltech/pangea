@@ -16,7 +16,7 @@ enum DiagramText {
         let titlePrefix = hasTitle ? " “\(cleanTitle!)”" : ""
 
         let elements = diagram.nodes.filter { !$0.isFrame }
-        let frames = diagram.nodes.filter { $0.isFrame }
+        let frames = diagram.orderedFrames
         guard !elements.isEmpty || !frames.isEmpty else {
             return hasTitle
                 ? "Empty whiteboard “\(cleanTitle!)” (no elements)."
@@ -31,11 +31,19 @@ enum DiagramText {
             lines.append("")
             lines.append("Frames:")
             for frame in frames {
-                let children = elements.filter { $0.frameID == frame.id }
+                let children = diagram.nodes.filter { $0.frameID == frame.id }
                 let childList = children.isEmpty
                     ? "empty"
-                    : children.map { quoted(label(for: $0, in: diagram)) }.joined(separator: ", ")
-                lines.append("- \(quoted(frameTitle(frame))) contains: \(childList)")
+                    : children.map { child in
+                        child.isFrame
+                            ? "\(quoted(frameTitle(child))) (frame)"
+                            : quoted(label(for: child, in: diagram))
+                    }.joined(separator: ", ")
+                if let parentID = frame.frameID, let parent = frames.first(where: { $0.id == parentID }) {
+                    lines.append("- \(quoted(frameTitle(frame))) (in frame \(quoted(frameTitle(parent)))) contains: \(childList)")
+                } else {
+                    lines.append("- \(quoted(frameTitle(frame))) contains: \(childList)")
+                }
             }
         }
 
@@ -90,6 +98,7 @@ enum DiagramText {
     /// A stable label for edge references: the node's text/embed title, else
     /// "[image]" for an image, else a positional fallback ("Element 3").
     private static func label(for node: DiagramNode, in diagram: Diagram) -> String {
+        if node.isFrame { return frameTitle(node) }
         if node.isEmbed { return embedTitle(node) }
         if hasText(node) { return cleanText(node.text) }
         if node.isImage { return "[image]" }
@@ -110,6 +119,7 @@ enum DiagramText {
         switch shape {
         case .rectangle: return "rectangle"
         case .ellipse: return "ellipse"
+        case .stickyNote: return "sticky note"
         case .text: return "text"
         case .frame: return "frame"
         }

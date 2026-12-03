@@ -81,7 +81,8 @@ enum AlignmentSnapping {
 
 /// Snapshot of the whiteboard state captured for undo/redo.
 struct WhiteboardSnapshot: Equatable {
-    var diagram: Diagram
+    var localDiagram: Diagram
+    var frameSlices: [FrameSliceKey: FrameSlice]
     var selectedNodes: Set<UUID>
     var selectedEdges: Set<UUID>
 }
@@ -93,6 +94,7 @@ struct WhiteboardSnapshot: Equatable {
 @MainActor
 final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     @Published var diagram: Diagram
+    @Published private(set) var referenceIndex = FrameReferenceIndex()
     @Published var selectedNodes: Set<UUID> = []
     @Published var selectedEdges: Set<UUID> = []
     /// Rubber-band selection rectangle (document coords) while shift-dragging.
@@ -103,6 +105,12 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     /// Embed node currently receiving mouse/scroll events (WebView interaction).
     @Published var interactingNodeID: UUID?
     @Published var draft: DraftConnection?
+    /// Sticky note colour remembered from the first `n` hotkey or toolbar pick.
+    @Published var rememberedStickyColorHex: String?
+    /// True after pressing `n` while waiting for a canvas click to place the sticky note.
+    @Published var isPlacingStickyNote = false
+    /// Triggered when `n` is pressed before any sticky note colour has been chosen.
+    @Published var pendingStickyColorSelection = false
     /// Mirrored from the scroll view for the "%" label and minimap.
     @Published var magnification: CGFloat = 1
     @Published var visibleRect: CGRect = .zero
@@ -130,8 +138,27 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     /// While the user drags/edits, don't clobber local state with a model reload.
     var isInteracting = false
 
+    let instanceID = UUID()
+    var noteID: UUID { note.id }
+
     private let note: Note
-    var modelContext: ModelContext?
+    private var localDiagram: Diagram
+    private var pendingReload = false
+    nonisolated(unsafe) private var notificationObservers: [NSObjectProtocol] = []
+
+    var whiteboardStore: (any WhiteboardStore)? {
+        didSet {
+            if whiteboardStore != nil {
+                reloadFromModel()
+            }
+        }
+    }
+
+    var modelContext: ModelContext? {
+        didSet {
+            whiteboardStore = modelContext.map(SwiftDataWhiteboardStore.init)
+        }
+    }
     /// Called after `persist()` when the diagram's textual summary changed, so
     /// the note can be re-embedded for search/RAG.
     var onContentChanged: (() -> Void)?
@@ -153,19 +180,146 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
 
     init(note: Note) {
         self.note = note
-        self.diagram = DiagramStore.decode(note.diagramData)
+        let decoded = DiagramStore.decode(note.diagramData)
+        self.localDiagram = decoded
+        self.diagram = decoded
+        observeNotifications()
+    }
+
+    deinit {
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func observeNotifications() {
+        let center = NotificationCenter.default
+        let changeObserver = center.addObserver(forName: .whiteboardDidChange, object: nil, queue: nil) { [weak self] notification in
+            guard let info = WhiteboardReferenceSync.parseDidChange(notification) else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleExternalWhiteboardChange(whiteboardID: info.whiteboardID, senderID: info.senderID)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleExternalWhiteboardChange(whiteboardID: info.whiteboardID, senderID: info.senderID)
+                }
+            }
+        }
+        let focusObserver = center.addObserver(forName: .whiteboardFocusFrame, object: nil, queue: nil) { [weak self] notification in
+            guard let info = WhiteboardReferenceSync.parseFocusFrame(notification) else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleFocusFrame(whiteboardID: info.whiteboardID, frameID: info.frameID)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleFocusFrame(whiteboardID: info.whiteboardID, frameID: info.frameID)
+                }
+            }
+        }
+        notificationObservers = [changeObserver, focusObserver]
+    }
+
+    private func handleExternalWhiteboardChange(whiteboardID: UUID, senderID: UUID) {
+        guard senderID != instanceID else { return }
+        let affectsSelf = whiteboardID == note.id
+            || localDiagram.frameReferences.contains { $0.sourceWhiteboardID == whiteboardID }
+        guard affectsSelf else { return }
+        if isInteracting || editingNodeID != nil {
+            pendingReload = true
+        } else {
+            reloadFromModel()
+        }
+    }
+
+    private func flushPendingReloadIfNeeded() {
+        guard pendingReload, !isInteracting, editingNodeID == nil else { return }
+        pendingReload = false
+        reloadFromModel()
+    }
+
+    private func handleFocusFrame(whiteboardID: UUID, frameID: UUID) {
+        guard whiteboardID == note.id else { return }
+        reloadFromModel()
+        guard let node = diagram.node(frameID) else { return }
+        selectOnly(node: frameID)
+        focusCanvasIfKey()
+        guard let sv = scrollView else { return }
+        let visible = sv.documentVisibleRect
+        if !visible.contains(node.frame) {
+            let centeredOrigin = NSPoint(
+                x: max(0, node.center.x - visible.width / 2),
+                y: max(0, node.center.y - visible.height / 2)
+            )
+            sv.contentView.scroll(to: centeredOrigin)
+            sv.reflectScrolledClipView(sv.contentView)
+            syncFromScrollView()
+        }
     }
 
     // MARK: - Persistence
 
+    private func loadSourceDiagrams(for references: [DiagramFrameReference]) -> [UUID: Diagram] {
+        guard let whiteboardStore else { return [:] }
+        var result: [UUID: Diagram] = [:]
+        for sourceID in Set(references.map(\.sourceWhiteboardID)) {
+            if let sourceNote = whiteboardStore.fetchWhiteboard(id: sourceID) {
+                result[sourceID] = DiagramStore.decode(sourceNote.diagramData)
+            }
+        }
+        return result
+    }
+
     func persist() {
-        note.diagramData = DiagramStore.encode(diagram)
-        // Mirror a text summary into `content` so the whiteboard is embeddable /
-        // searchable (RAG + full-text) — only when it actually changed, so pure
-        // position drags don't churn embeddings.
+        var sourceNotes: [UUID: Note] = [:]
+        var sourceDiagrams: [UUID: Diagram] = [:]
+        if let whiteboardStore {
+            for sourceID in Set(localDiagram.frameReferences.map(\.sourceWhiteboardID)) {
+                if let sourceNote = whiteboardStore.fetchWhiteboard(id: sourceID) {
+                    sourceNotes[sourceID] = sourceNote
+                    sourceDiagrams[sourceID] = DiagramStore.decode(sourceNote.diagramData)
+                }
+            }
+        }
+
+        let split = WhiteboardFrameReferences.split(
+            displayed: diagram,
+            localReferences: localDiagram.frameReferences,
+            sourceDiagrams: sourceDiagrams
+        )
+
+        for (sourceID, updatedSource) in split.sourceUpdates {
+            guard let sourceNote = sourceNotes[sourceID] else { continue }
+            sourceNote.diagramData = DiagramStore.encode(updatedSource)
+            let resolvedSource = WhiteboardReferenceSync.resolveDiagram(
+                local: updatedSource,
+                hostWhiteboardID: sourceID,
+                in: whiteboardStore
+            )
+            WhiteboardReferenceSync.syncContentSummary(for: sourceNote, resolvedDiagram: resolvedSource.diagram)
+            sourceNote.updatedAt = Date()
+        }
+
+        localDiagram = split.localDiagram
+        note.diagramData = DiagramStore.encode(localDiagram)
         syncContentSummary()
         note.updatedAt = Date()
-        try? modelContext?.save()
+        whiteboardStore?.save()
+
+        let reResolved = WhiteboardReferenceSync.resolveDiagram(
+            local: localDiagram,
+            hostWhiteboardID: note.id,
+            in: whiteboardStore
+        )
+        if referenceIndex != reResolved.index {
+            referenceIndex = reResolved.index
+        }
+
+        WhiteboardReferenceSync.postDidChange(whiteboardID: note.id, senderID: instanceID)
+        for sourceID in split.sourceUpdates.keys {
+            WhiteboardReferenceSync.postDidChange(whiteboardID: sourceID, senderID: instanceID)
+        }
     }
 
     func updateTitle(_ rawTitle: String) {
@@ -174,7 +328,8 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
         note.title = trimmed
         syncContentSummary()
         note.updatedAt = Date()
-        try? modelContext?.save()
+        whiteboardStore?.save()
+        WhiteboardReferenceSync.postDidChange(whiteboardID: note.id, senderID: instanceID)
     }
 
     func describeDiagram() -> String {
@@ -182,22 +337,57 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     }
 
     private func syncContentSummary() {
-        let summary = describeDiagram()
-        guard note.content != summary else { return }
-        note.content = summary
-        onContentChanged?()
+        if WhiteboardReferenceSync.syncContentSummary(for: note, resolvedDiagram: diagram) {
+            onContentChanged?()
+        }
     }
 
     func reloadFromModel() {
-        guard !isInteracting else { return }
-        let incoming = DiagramStore.decode(note.diagramData)
-        if incoming != diagram { diagram = incoming }
+        guard !isInteracting, editingNodeID == nil else {
+            pendingReload = true
+            return
+        }
+        let decodedLocal = DiagramStore.decode(note.diagramData)
+        let resolved = WhiteboardReferenceSync.resolveDiagram(
+            local: decodedLocal,
+            hostWhiteboardID: note.id,
+            in: whiteboardStore
+        )
+        localDiagram = decodedLocal
+        if diagram != resolved.diagram {
+            diagram = resolved.diagram
+        }
+        if referenceIndex != resolved.index {
+            referenceIndex = resolved.index
+        }
+        let validNodeIDs = Set(diagram.nodes.map(\.id))
+        let validEdgeIDs = Set(diagram.edges.map(\.id))
+        selectedNodes.formIntersection(validNodeIDs)
+        selectedEdges.formIntersection(validEdgeIDs)
     }
 
     // MARK: - Undo / Redo
 
     private func currentSnapshot() -> WhiteboardSnapshot {
-        WhiteboardSnapshot(diagram: diagram, selectedNodes: selectedNodes, selectedEdges: selectedEdges)
+        let sourceDiagrams = loadSourceDiagrams(for: localDiagram.frameReferences)
+        let split = WhiteboardFrameReferences.split(
+            displayed: diagram,
+            localReferences: localDiagram.frameReferences,
+            sourceDiagrams: sourceDiagrams
+        )
+        var slices: [FrameSliceKey: FrameSlice] = [:]
+        for ref in split.localDiagram.frameReferences {
+            let key = FrameSliceKey(sourceWhiteboardID: ref.sourceWhiteboardID, sourceFrameID: ref.sourceFrameID)
+            if let sourceDiagram = split.sourceUpdates[ref.sourceWhiteboardID] ?? sourceDiagrams[ref.sourceWhiteboardID] {
+                slices[key] = WhiteboardFrameReferences.extractSlice(from: sourceDiagram, frameID: ref.sourceFrameID)
+            }
+        }
+        return WhiteboardSnapshot(
+            localDiagram: split.localDiagram,
+            frameSlices: slices,
+            selectedNodes: selectedNodes,
+            selectedEdges: selectedEdges
+        )
     }
 
     private func syncUndoState() {
@@ -206,7 +396,8 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     }
 
     private func recordUndo(from before: WhiteboardSnapshot) {
-        guard before.diagram != diagram else { return }
+        let after = currentSnapshot()
+        guard before.localDiagram != after.localDiagram || before.frameSlices != after.frameSlices else { return }
         undoStack.append(before)
         if undoStack.count > Self.maxHistory {
             undoStack.removeFirst(undoStack.count - Self.maxHistory)
@@ -257,9 +448,54 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     }
 
     private func applySnapshot(_ snapshot: WhiteboardSnapshot) {
-        diagram = snapshot.diagram
-        selectedNodes = snapshot.selectedNodes
-        selectedEdges = snapshot.selectedEdges
+        var modifiedSources: Set<UUID> = []
+        if let whiteboardStore {
+            var sourceNotes: [UUID: Note] = [:]
+            var sourceDiagrams: [UUID: Diagram] = [:]
+            for (key, targetSlice) in snapshot.frameSlices {
+                let sourceNote = sourceNotes[key.sourceWhiteboardID]
+                    ?? whiteboardStore.fetchWhiteboard(id: key.sourceWhiteboardID)
+                guard let sourceNote else { continue }
+                sourceNotes[key.sourceWhiteboardID] = sourceNote
+                let currentSource = sourceDiagrams[key.sourceWhiteboardID] ?? DiagramStore.decode(sourceNote.diagramData)
+                let currentSlice = WhiteboardFrameReferences.extractSlice(from: currentSource, frameID: key.sourceFrameID)
+                if currentSlice != targetSlice {
+                    let updatedSource = WhiteboardFrameReferences.applySlice(
+                        targetSlice,
+                        to: currentSource,
+                        frameID: key.sourceFrameID
+                    )
+                    sourceDiagrams[key.sourceWhiteboardID] = updatedSource
+                    modifiedSources.insert(key.sourceWhiteboardID)
+                }
+            }
+            for sourceID in modifiedSources {
+                guard let sourceNote = sourceNotes[sourceID], let updatedSource = sourceDiagrams[sourceID] else { continue }
+                sourceNote.diagramData = DiagramStore.encode(updatedSource)
+                let resolvedSource = WhiteboardReferenceSync.resolveDiagram(
+                    local: updatedSource,
+                    hostWhiteboardID: sourceID,
+                    in: whiteboardStore
+                )
+                WhiteboardReferenceSync.syncContentSummary(for: sourceNote, resolvedDiagram: resolvedSource.diagram)
+                sourceNote.updatedAt = Date()
+            }
+        }
+
+        localDiagram = snapshot.localDiagram
+        note.diagramData = DiagramStore.encode(localDiagram)
+        let resolved = WhiteboardReferenceSync.resolveDiagram(
+            local: localDiagram,
+            hostWhiteboardID: note.id,
+            in: whiteboardStore
+        )
+        diagram = resolved.diagram
+        referenceIndex = resolved.index
+
+        let validNodeIDs = Set(diagram.nodes.map(\.id))
+        let validEdgeIDs = Set(diagram.edges.map(\.id))
+        selectedNodes = snapshot.selectedNodes.intersection(validNodeIDs)
+        selectedEdges = snapshot.selectedEdges.intersection(validEdgeIDs)
         editingNodeID = nil
         interactingNodeID = nil
         marquee = nil
@@ -274,8 +510,18 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
         editBeforeSnapshot = nil
         colorBeforeSnapshot = nil
         isInteracting = false
+        pendingReload = false
+        isPlacingStickyNote = false
         syncUndoState()
-        persist()
+
+        syncContentSummary()
+        note.updatedAt = Date()
+        whiteboardStore?.save()
+
+        WhiteboardReferenceSync.postDidChange(whiteboardID: note.id, senderID: instanceID)
+        for sourceID in modifiedSources {
+            WhiteboardReferenceSync.postDidChange(whiteboardID: sourceID, senderID: instanceID)
+        }
         focusCanvasIfKey()
     }
 
@@ -297,6 +543,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     /// Appends a newly inserted node, shifts the diagram if it landed at
     /// negative coordinates, and persists.
     private func appendNode(_ node: DiagramNode, startEditing: Bool = false) {
+        isPlacingStickyNote = false
         performUndoableMutation {
             diagram.nodes.append(node)
             selectOnly(node: node.id)
@@ -309,28 +556,81 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
         persist()
     }
 
-    func addNode(_ shape: NodeShape, colorHex: String? = nil) {
+    func addNode(_ shape: NodeShape, colorHex: String? = nil, at point: CGPoint? = nil) {
+        isPlacingStickyNote = false
         let size = Self.defaultSize(for: shape)
-        let centre = visibleCentre
-        let node = DiagramNode(
+        let centre = point ?? visibleCentre
+        var node = DiagramNode(
             shape: shape.rawValue,
             x: centre.x - size.width / 2,
             y: centre.y - size.height / 2,
             width: size.width,
             height: size.height,
             text: "",
-            colorHex: colorHex ?? (shape == .text ? "#000000" : "#FFFFFF")
+            colorHex: colorHex ?? Self.defaultColorHex(for: shape)
         )
+        if shape == .stickyNote {
+            node.borderWidth = 0
+        }
+        if point != nil, !node.isFrame {
+            node.frameID = frameContaining(centre)
+        }
         appendNode(node, startEditing: true)
+    }
+
+    static func defaultColorHex(for shape: NodeShape) -> String {
+        switch shape {
+        case .text: return "#000000"
+        case .stickyNote: return "#FDE68A"
+        case .frame: return "#F2F2F7"
+        case .rectangle, .ellipse: return "#FFFFFF"
+        }
     }
 
     static func defaultSize(for shape: NodeShape) -> CGSize {
         switch shape {
         case .rectangle: return CGSize(width: 150, height: 72)
         case .ellipse: return CGSize(width: 130, height: 90)
+        case .stickyNote: return CGSize(width: 160, height: 160)
         case .text: return CGSize(width: 140, height: 40)
         case .frame: return CGSize(width: 360, height: 260)
         }
+    }
+
+    /// Handles the `n` hotkey when nothing is selected on the canvas: asks for
+    /// a colour on the first use, or immediately enters click-to-place mode
+    /// using `rememberedStickyColorHex` from the second use onward.
+    func triggerStickyHotkey() {
+        guard !hasSelection, editingNodeID == nil, interactingNodeID == nil else { return }
+        if rememberedStickyColorHex != nil {
+            isPlacingStickyNote = true
+        } else {
+            pendingStickyColorSelection = true
+        }
+    }
+
+    /// Stores the chosen sticky note colour and either enters click-to-place mode
+    /// (hotkey flow) or inserts at the visible centre immediately (toolbar flow).
+    func selectStickyColor(_ hex: String, enterPlacementMode: Bool) {
+        rememberedStickyColorHex = hex
+        if enterPlacementMode {
+            isPlacingStickyNote = true
+        } else {
+            isPlacingStickyNote = false
+            addNode(.stickyNote, colorHex: hex)
+        }
+    }
+
+    /// Places a sticky note centred at the given document coordinate using the
+    /// remembered colour (or the default sticky note colour as a fallback).
+    func placeStickyNote(at point: CGPoint) {
+        let hex = rememberedStickyColorHex ?? Self.defaultColorHex(for: .stickyNote)
+        isPlacingStickyNote = false
+        addNode(.stickyNote, colorHex: hex, at: point)
+    }
+
+    func cancelStickyPlacement() {
+        isPlacingStickyNote = false
     }
 
     /// Adds a titled container frame at the visible centre.
@@ -348,6 +648,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
         )
         node.borderColorHex = "#C7C7CC"
         node.borderWidth = 1
+        node.frameID = diagram.frameContaining(rect: node.frame, excluding: [node.id])
         appendNode(node, startEditing: true)
     }
 
@@ -427,6 +728,9 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
         copy.y = node.y
         copy.text = ""
         copy.groupID = nil // a Tab-duplicate is a standalone figure
+        copy.frameID = copy.isFrame
+            ? diagram.frameContaining(rect: copy.frame, excluding: [copy.id])
+            : frameContaining(copy.center)
         performUndoableMutation {
             diagram.nodes.append(copy)
             selectOnly(node: copy.id)
@@ -453,7 +757,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     // (the gestures run in the ".document" coordinate space), so no scaling.
 
     /// Drags every selected node together by the same translation. Selecting a
-    /// frame also carries the nodes contained in it.
+    /// frame also carries all descendants contained in it (including nested frames).
     func beginGroupDrag() {
         isInteracting = true
         dragBeforeSnapshot = currentSnapshot()
@@ -461,7 +765,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
         dragOrigins = [:]
         var moving = selectedNodes
         for id in selectedNodes where diagram.node(id)?.isFrame == true {
-            moving.formUnion(children(ofFrame: id))
+            moving.formUnion(diagram.frameDescendants(of: id))
         }
         for id in moving {
             if let node = diagram.node(id) { dragOrigins[id] = CGPoint(x: node.x, y: node.y) }
@@ -494,6 +798,10 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
             diagram.nodes[i].x += dx
             diagram.nodes[i].y += dy
         }
+        for i in localDiagram.frameReferences.indices {
+            localDiagram.frameReferences[i].x += dx
+            localDiagram.frameReferences[i].y += dy
+        }
         guard let scrollView else { return }
         let origin = scrollView.contentView.bounds.origin
         scrollView.contentView.scroll(to: NSPoint(x: origin.x + dx, y: origin.y + dy))
@@ -525,12 +833,67 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     }
 
     func endGroupDrag() {
-        // Re-evaluate which frame each moved (non-frame) node now sits in. Nodes
-        // carried along with their frame stay inside it (they moved together).
-        for id in dragOrigins.keys {
-            guard let i = index(of: id), !diagram.nodes[i].isFrame else { continue }
-            diagram.nodes[i].frameID = frameContaining(diagram.nodes[i].center, excluding: id)
+        // Re-evaluate which frame each top-level moved node now sits in. Nodes
+        // carried along with their parent frame stay inside it (they moved together).
+        let referencedNodeIDs = Set(referenceIndex.ownerFrameByNodeID.keys)
+        let topLevelMovedIDs = dragOrigins.keys.filter { id in
+            guard let node = diagram.node(id) else { return false }
+            if let currentFrameID = node.frameID, dragOrigins[currentFrameID] != nil {
+                return false
+            }
+            return true
         }
+
+        var detachedNestedFromSource: [UUID: Set<UUID>] = [:]
+
+        // Pass 1: Update moved frames first (using strict full-enclosure containment).
+        for id in topLevelMovedIDs {
+            guard let i = index(of: id), diagram.nodes[i].isFrame else { continue }
+            let descendants = diagram.frameDescendants(of: id)
+            var excluded = descendants
+            excluded.insert(id)
+            let containsReferencedFrame = !referenceIndex.isReferencedNode(id)
+                && descendants.contains { referenceIndex.isReferencedFrame($0) }
+            if referenceIndex.isReferencedFrame(id) || containsReferencedFrame {
+                excluded.formUnion(referencedNodeIDs)
+            }
+            let newFrameID = diagram.frameContaining(rect: diagram.nodes[i].frame, excluding: excluded)
+
+            // If a nested frame inside a referenced frame was dragged out of that
+            // referenced frame, detach any external references to it before persist().
+            if !referenceIndex.isReferencedFrame(id),
+               let ownerRef = referenceIndex.reference(forNode: id) {
+                let staysInOwner = newFrameID.map { ownerRef.memberNodeIDs.contains($0) } ?? false
+                if !staysInOwner {
+                    let movedSubFrames = descendants.filter {
+                        diagram.node($0)?.isFrame == true && ownerRef.memberNodeIDs.contains($0)
+                    }
+                    var ids = Set(movedSubFrames)
+                    ids.insert(id)
+                    detachedNestedFromSource[ownerRef.reference.sourceWhiteboardID, default: []].formUnion(ids)
+                }
+            }
+
+            diagram.nodes[i].frameID = newFrameID
+        }
+
+        // Pass 2: Update moved non-frame nodes (using centre-point containment).
+        for id in topLevelMovedIDs {
+            guard let i = index(of: id), !diagram.nodes[i].isFrame else { continue }
+            diagram.nodes[i].frameID = diagram.frameContaining(point: diagram.nodes[i].center, excluding: [id])
+        }
+
+        if !detachedNestedFromSource.isEmpty, let whiteboardStore {
+            for (sourceID, frameIDs) in detachedNestedFromSource {
+                WhiteboardReferenceSync.detachReferences(
+                    toSourceWhiteboard: sourceID,
+                    frameIDs: frameIDs,
+                    in: whiteboardStore,
+                    senderID: instanceID
+                )
+            }
+        }
+
         dragOrigins = [:]
         guides = []
         isInteracting = false
@@ -539,6 +902,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
             recordUndo(from: before)
         }
         persist()
+        flushPendingReloadIfNeeded()
     }
 
     func beginResize(_ id: UUID) {
@@ -574,6 +938,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
             recordUndo(from: before)
         }
         persist()
+        flushPendingReloadIfNeeded()
     }
 
     // MARK: - Edges
@@ -584,9 +949,14 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     }
 
     func finishDraft(at point: CGPoint) {
-        defer { draft = nil; isInteracting = false }
+        defer {
+            draft = nil
+            isInteracting = false
+            flushPendingReloadIfNeeded()
+        }
         guard let draft else { return }
-        guard let target = diagram.nodes.last(where: { $0.frame.contains(point) }),
+        guard let targetID = hitTestNode(at: point),
+              let target = diagram.node(targetID),
               target.id != draft.from else { return }
         if !diagram.edges.contains(where: { $0.from == draft.from && $0.to == target.id }) {
             performUndoableMutation {
@@ -679,6 +1049,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
             recordUndo(from: before)
         }
         persist()
+        flushPendingReloadIfNeeded()
     }
 
     // MARK: - Selection / deletion
@@ -688,16 +1059,21 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
     /// Topmost node whose frame contains `point`.
     func hitTestNode(at point: CGPoint) -> UUID? {
         // Regular nodes (rendered on top) win over frames; only fall back to a
-        // frame when the click missed every child.
+        // frame (deepest/topmost first) when the click missed every child.
         if let node = diagram.nodes.last(where: { !$0.isFrame && $0.frame.contains(point) }) {
             return node.id
         }
-        return diagram.nodes.last(where: { $0.isFrame && $0.frame.contains(point) })?.id
+        return diagram.orderedFrames.last(where: { $0.frame.contains(point) })?.id
     }
 
-    /// The top-most frame whose bounds contain `point` (excluding `excluding`).
+    /// The deepest/top-most frame whose bounds contain `point` (excluding `excluding`).
     func frameContaining(_ point: CGPoint, excluding: UUID? = nil) -> UUID? {
-        diagram.nodes.last(where: { $0.isFrame && $0.id != excluding && $0.frame.contains(point) })?.id
+        diagram.frameContaining(point: point, excluding: excluding.map { [$0] } ?? [])
+    }
+
+    /// The deepest/top-most frame that strictly encloses `rect` (excluding `excluding`).
+    func frameContaining(frame rect: CGRect, excluding: Set<UUID> = []) -> UUID? {
+        diagram.frameContaining(rect: rect, excluding: excluding)
     }
 
     /// Ids of the nodes contained in a frame.
@@ -757,7 +1133,11 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
 
     // MARK: - Grouping
 
-    var canGroup: Bool { selectedNodes.count >= 2 }
+    var canGroup: Bool {
+        guard selectedNodes.count >= 2 else { return false }
+        let owners = Set(selectedNodes.map { referenceIndex.ownerFrameByNodeID[$0] })
+        return owners.count == 1
+    }
     var canUngroup: Bool { selectedNodes.contains { diagram.node($0)?.groupID != nil } }
 
     private func groupMembers(_ groupID: UUID) -> [UUID] {
@@ -877,6 +1257,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
             recordUndo(from: before)
         }
         persist()
+        flushPendingReloadIfNeeded()
     }
 
     /// Activates a WebView embed so it receives mouse/scroll events.
@@ -890,20 +1271,212 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
 
     func deleteSelection() {
         guard hasSelection else { return }
+        let deletedReferencedFrames = Set(selectedNodes.filter { referenceIndex.isReferencedFrame($0) })
+        let deletedLocalFrames = Set(selectedNodes.filter {
+            !referenceIndex.isReferencedNode($0) && diagram.node($0)?.isFrame == true
+        })
+
+        var deletedNestedFramesBySource: [UUID: Set<UUID>] = [:]
+        for id in selectedNodes where !referenceIndex.isReferencedFrame(id) && diagram.node(id)?.isFrame == true {
+            if let ownerRef = referenceIndex.reference(forNode: id) {
+                deletedNestedFramesBySource[ownerRef.reference.sourceWhiteboardID, default: []].insert(id)
+            }
+        }
+
+        if !deletedLocalFrames.isEmpty, let whiteboardStore {
+            WhiteboardReferenceSync.detachReferences(
+                toSourceWhiteboard: note.id,
+                frameIDs: deletedLocalFrames,
+                sourceDiagramOverride: localDiagram,
+                in: whiteboardStore,
+                senderID: instanceID
+            )
+        }
+        if !deletedNestedFramesBySource.isEmpty, let whiteboardStore {
+            for (sourceID, frameIDs) in deletedNestedFramesBySource {
+                WhiteboardReferenceSync.detachReferences(
+                    toSourceWhiteboard: sourceID,
+                    frameIDs: frameIDs,
+                    in: whiteboardStore,
+                    senderID: instanceID
+                )
+            }
+        }
+
         performUndoableMutation {
-            let nodes = selectedNodes
-            let deletedFrames = Set(diagram.nodes.filter { nodes.contains($0.id) && $0.isFrame }.map(\.id))
-            diagram.nodes.removeAll { nodes.contains($0.id) }
-            diagram.edges.removeAll { nodes.contains($0.from) || nodes.contains($0.to) || selectedEdges.contains($0.id) }
-            // Orphan any nodes that belonged to a deleted frame.
-            if !deletedFrames.isEmpty {
-                for i in diagram.nodes.indices where diagram.nodes[i].frameID.map(deletedFrames.contains) == true {
-                    diagram.nodes[i].frameID = nil
+            let preDeleteDiagram = diagram
+            var nodesToRemove = selectedNodes
+            for refFrameID in deletedReferencedFrames {
+                if let resolvedRef = referenceIndex.byFrameID[refFrameID] {
+                    nodesToRemove.formUnion(resolvedRef.memberNodeIDs)
+                }
+            }
+            diagram.nodes.removeAll { nodesToRemove.contains($0.id) }
+            diagram.edges.removeAll {
+                nodesToRemove.contains($0.from)
+                    || nodesToRemove.contains($0.to)
+                    || selectedEdges.contains($0.id)
+            }
+            // Re-parent any surviving nodes whose parent frame was removed to
+            // the nearest surviving ancestor frame (or nil if none).
+            for i in diagram.nodes.indices {
+                if let parentID = diagram.nodes[i].frameID, nodesToRemove.contains(parentID) {
+                    diagram.nodes[i].frameID = preDeleteDiagram.survivingFrameAncestor(
+                        of: parentID,
+                        removing: nodesToRemove
+                    )
                 }
             }
             clearSelection()
         }
         persist()
+    }
+
+    // MARK: - Frame references
+
+    struct FrameReferenceClipboard: Equatable, Sendable {
+        var sourceWhiteboardID: UUID
+        var sourceFrameID: UUID
+    }
+
+    private static var frameReferenceClipboard: FrameReferenceClipboard?
+
+    func availableFramesToReference() -> [WhiteboardFrameCatalogGroup] {
+        guard let whiteboardStore else { return [] }
+        let whiteboards = whiteboardStore.fetchWhiteboards().map {
+            (id: $0.id, title: $0.whiteboardTitle, diagram: DiagramStore.decode($0.diagramData))
+        }
+        let existing = Set(localDiagram.frameReferences.map {
+            FrameSliceKey(sourceWhiteboardID: $0.sourceWhiteboardID, sourceFrameID: $0.sourceFrameID)
+        })
+        return WhiteboardFrameReferences.availableFrames(
+            in: whiteboards,
+            excluding: note.id,
+            alreadyReferenced: existing
+        )
+    }
+
+    @discardableResult
+    func addFrameReference(sourceWhiteboardID: UUID, sourceFrameID: UUID, at point: CGPoint? = nil) -> Bool {
+        guard sourceWhiteboardID != note.id else { return false }
+        if let existing = localDiagram.frameReferences.first(where: {
+            $0.sourceWhiteboardID == sourceWhiteboardID && $0.sourceFrameID == sourceFrameID
+        }) {
+            selectOnly(node: existing.sourceFrameID)
+            return false
+        }
+        if diagram.node(sourceFrameID) != nil {
+            selectOnly(node: sourceFrameID)
+            return false
+        }
+        guard let whiteboardStore,
+              let sourceNote = whiteboardStore.fetchWhiteboard(id: sourceWhiteboardID) else {
+            return false
+        }
+        let sourceDiagram = DiagramStore.decode(sourceNote.diagramData)
+        guard let sourceFrame = sourceDiagram.nodes.first(where: { $0.id == sourceFrameID && $0.isFrame }) else {
+            return false
+        }
+        let sourceDescendants = sourceDiagram.frameDescendants(of: sourceFrameID)
+        let sourceAncestors = Set(sourceDiagram.frameAncestors(of: sourceFrameID))
+        let existingFromSameSource = Set(
+            localDiagram.frameReferences
+                .filter { $0.sourceWhiteboardID == sourceWhiteboardID }
+                .map(\.sourceFrameID)
+        )
+        if !existingFromSameSource.isDisjoint(with: sourceDescendants.union(sourceAncestors)) {
+            return false
+        }
+        let centre = point ?? visibleCentre
+        let placedX = centre.x - sourceFrame.width / 2
+        let placedY = centre.y - sourceFrame.height / 2
+        let placedRect = CGRect(x: placedX, y: placedY, width: sourceFrame.width, height: sourceFrame.height)
+        let parentLocalFrameID = diagram.frameContaining(
+            rect: placedRect,
+            excluding: Set(referenceIndex.ownerFrameByNodeID.keys)
+        )
+        let ref = DiagramFrameReference(
+            sourceWhiteboardID: sourceWhiteboardID,
+            sourceFrameID: sourceFrameID,
+            x: placedX,
+            y: placedY,
+            frameID: parentLocalFrameID
+        )
+        performUndoableMutation {
+            localDiagram.frameReferences.append(ref)
+            let resolved = WhiteboardReferenceSync.resolveDiagram(
+                local: localDiagram,
+                hostWhiteboardID: note.id,
+                in: whiteboardStore
+            )
+            diagram = resolved.diagram
+            referenceIndex = resolved.index
+            selectOnly(node: sourceFrameID)
+            shiftContentIntoBounds()
+        }
+        persist()
+        return true
+    }
+
+    @discardableResult
+    func detachFrameReference(_ frameID: UUID) -> UUID? {
+        guard let refInfo = referenceIndex.byFrameID[frameID],
+              let whiteboardStore,
+              let sourceNote = whiteboardStore.fetchWhiteboard(id: refInfo.reference.sourceWhiteboardID) else {
+            return nil
+        }
+        let sourceDiagram = DiagramStore.decode(sourceNote.diagramData)
+        let currentLocal = WhiteboardFrameReferences.split(
+            displayed: diagram,
+            localReferences: localDiagram.frameReferences,
+            sourceDiagrams: [refInfo.reference.sourceWhiteboardID: sourceDiagram]
+        ).localDiagram
+        guard let detached = WhiteboardFrameReferences.detach(
+            frameID: frameID,
+            in: currentLocal,
+            sourceDiagram: sourceDiagram
+        ) else {
+            return nil
+        }
+        performUndoableMutation {
+            localDiagram = detached.diagram
+            let resolved = WhiteboardReferenceSync.resolveDiagram(
+                local: localDiagram,
+                hostWhiteboardID: note.id,
+                in: whiteboardStore
+            )
+            diagram = resolved.diagram
+            referenceIndex = resolved.index
+            selectOnly(node: detached.newFrameID)
+        }
+        persist()
+        return detached.newFrameID
+    }
+
+    func copyFrameReference(_ frameID: UUID) {
+        let target: FrameReferenceClipboard
+        if let refInfo = referenceIndex.byFrameID[frameID] {
+            target = FrameReferenceClipboard(
+                sourceWhiteboardID: refInfo.reference.sourceWhiteboardID,
+                sourceFrameID: refInfo.reference.sourceFrameID
+            )
+        } else if diagram.node(frameID)?.isFrame == true,
+                  let ownerRef = referenceIndex.reference(forNode: frameID) {
+            target = FrameReferenceClipboard(
+                sourceWhiteboardID: ownerRef.reference.sourceWhiteboardID,
+                sourceFrameID: frameID
+            )
+        } else if diagram.node(frameID)?.isFrame == true {
+            target = FrameReferenceClipboard(
+                sourceWhiteboardID: note.id,
+                sourceFrameID: frameID
+            )
+        } else {
+            return
+        }
+        Self.frameReferenceClipboard = target
+        Self.clipboard = nil
+        Self.internalCopyChangeCount = NSPasteboard.general.changeCount
     }
 
     // MARK: - Clipboard (in-process, shared across whiteboard windows)
@@ -916,6 +1489,7 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
 
     func copySelection() {
         guard !selectedNodes.isEmpty else { return }
+        Self.frameReferenceClipboard = nil
         let nodes = diagram.nodes.filter { selectedNodes.contains($0.id) }
         let edges = diagram.edges.filter { selectedNodes.contains($0.from) && selectedNodes.contains($0.to) }
         Self.clipboard = Diagram(nodes: nodes, edges: edges)
@@ -937,15 +1511,29 @@ final class WhiteboardModel: ObservableObject, WhiteboardUndoHandling {
             addImage(data, pixelSize: size)
             return
         }
+        if let refClip = Self.frameReferenceClipboard {
+            addFrameReference(sourceWhiteboardID: refClip.sourceWhiteboardID, sourceFrameID: refClip.sourceFrameID)
+            return
+        }
         guard let fragment = Self.clipboard, !fragment.nodes.isEmpty else { return }
         var idMap: [UUID: UUID] = [:]
+        for node in fragment.nodes {
+            idMap[node.id] = UUID()
+        }
         // Remap group ids so pasted copies form their own groups (not merge into
         // the originals).
         var groupMap: [UUID: UUID] = [:]
         var newNodes: [DiagramNode] = []
         for var node in fragment.nodes {
-            let newID = UUID(); idMap[node.id] = newID
+            let newID = idMap[node.id] ?? UUID()
             node.id = newID; node.x += 24; node.y += 24
+            if let oldFID = node.frameID, let mappedFID = idMap[oldFID] {
+                node.frameID = mappedFID
+            } else {
+                node.frameID = node.isFrame
+                    ? diagram.frameContaining(rect: node.frame)
+                    : diagram.frameContaining(point: node.center)
+            }
             if let gid = node.groupID {
                 node.groupID = groupMap[gid] ?? {
                     let mapped = UUID(); groupMap[gid] = mapped; return mapped
@@ -1165,6 +1753,112 @@ private struct MiroBoardPickerSheet: View {
     }
 }
 
+/// Sheet that lets the user pick a frame from another whiteboard to embed as a live reference.
+private struct FrameReferencePickerSheet: View {
+    let groups: [WhiteboardFrameCatalogGroup]
+    var onCancel: () -> Void
+    var onSelect: (_ sourceWhiteboardID: UUID, _ sourceFrameID: UUID) -> Void
+
+    @State private var query = ""
+
+    private var filteredGroups: [WhiteboardFrameCatalogGroup] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return groups }
+        return groups.compactMap { group in
+            if group.title.localizedCaseInsensitiveContains(trimmed) {
+                return group
+            }
+            let matchingFrames = group.frames.filter { $0.title.localizedCaseInsensitiveContains(trimmed) }
+            guard !matchingFrames.isEmpty else { return nil }
+            return WhiteboardFrameCatalogGroup(id: group.id, title: group.title, frames: matchingFrames)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Frame aus Whiteboard einbinden").font(.headline)
+            Text("Änderungen an eingebundenen Frames und ihren Elementen werden live auf alle Whiteboards synchronisiert.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Whiteboard oder Frame suchen…", text: $query)
+                    .textFieldStyle(.plain)
+                if !query.isEmpty {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(7)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+
+            if filteredGroups.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "rectangle.dashed")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text(groups.isEmpty
+                         ? "Keine Frames in anderen Whiteboards vorhanden."
+                         : "Keine passenden Frames gefunden.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 200)
+            } else {
+                List {
+                    ForEach(filteredGroups) { group in
+                        Section(group.title) {
+                            ForEach(group.frames) { item in
+                                Button {
+                                    onSelect(group.id, item.id)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(Color(hex: item.colorHex))
+                                            .frame(width: 20, height: 16)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                    .stroke(Color.primary.opacity(0.2), lineWidth: 0.75)
+                                            )
+                                        Text(item.title)
+                                            .lineLimit(1)
+                                            .foregroundStyle(item.isAlreadyReferenced ? .secondary : .primary)
+                                        Spacer()
+                                        if item.isAlreadyReferenced {
+                                            Label("Bereits eingebunden", systemImage: "checkmark.circle.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            Text("\(item.childCount) \(item.childCount == 1 ? "Element" : "Elemente")")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(item.isAlreadyReferenced)
+                            }
+                        }
+                    }
+                }
+                .frame(height: 240)
+                .border(Color.secondary.opacity(0.2))
+            }
+
+            HStack {
+                Spacer()
+                Button("Abbrechen", role: .cancel, action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+}
+
 /// The whiteboard editing surface for a diagram note.
 struct WhiteboardView: View {
     @Bindable var note: Note
@@ -1173,6 +1867,8 @@ struct WhiteboardView: View {
     /// Opens the KI-Recherche for this whiteboard, supplying the diagram as text
     /// context and a handler that inserts an answer as a node.
     var onOpenAssistant: ((_ context: @escaping () -> String, _ onInsertNode: @escaping (String) -> Void) -> Void)?
+    /// Opens/focuses another whiteboard (e.g. "Jump to source" from a linked frame).
+    var onRevealWhiteboard: ((UUID) -> Void)?
 
     @Environment(\.modelContext) private var modelContext
     @Environment(AppearanceSettings.self) private var appearance
@@ -1182,12 +1878,14 @@ struct WhiteboardView: View {
     @StateObject private var model: WhiteboardModel
     @State private var colorTarget: ColorTarget?
     @State private var paletteShape: NodeShape?
+    @State private var paletteOpenedByHotkey = false
     @State private var exportBusy = false
     @State private var exportAlert: ExportAlert?
     @State private var exportRequest: ExportRequest?
     @State private var exportError: MiroExportErrorState?
     @State private var showEmbedPrompt = false
     @State private var embedURLInput = ""
+    @State private var showFramePicker = false
     @State private var isEditingTitle = false
     @State private var titleDraft = ""
     @State private var isHoveringTitle = false
@@ -1195,10 +1893,12 @@ struct WhiteboardView: View {
 
     init(note: Note,
          onContentChanged: @escaping () -> Void = {},
-         onOpenAssistant: ((_ context: @escaping () -> String, _ onInsertNode: @escaping (String) -> Void) -> Void)? = nil) {
+         onOpenAssistant: ((_ context: @escaping () -> String, _ onInsertNode: @escaping (String) -> Void) -> Void)? = nil,
+         onRevealWhiteboard: ((UUID) -> Void)? = nil) {
         self.note = note
         self.onContentChanged = onContentChanged
         self.onOpenAssistant = onOpenAssistant
+        self.onRevealWhiteboard = onRevealWhiteboard
         _model = StateObject(wrappedValue: WhiteboardModel(note: note))
     }
 
@@ -1215,6 +1915,21 @@ struct WhiteboardView: View {
             model.onContentChanged = onContentChanged
         }
         .onChange(of: note.diagramData) { _, _ in model.reloadFromModel() }
+        .onChange(of: model.pendingStickyColorSelection) { _, pending in
+            if pending {
+                model.pendingStickyColorSelection = false
+                paletteOpenedByHotkey = true
+                paletteShape = .stickyNote
+            }
+        }
+        .onChange(of: paletteShape) { _, newValue in
+            if newValue == nil {
+                paletteOpenedByHotkey = false
+                if model.editingNodeID == nil {
+                    model.focusCanvasIfKey()
+                }
+            }
+        }
         .alert(exportAlert?.title ?? "", isPresented: Binding(
             get: { exportAlert != nil },
             set: { if !$0 { exportAlert = nil } }
@@ -1253,6 +1968,24 @@ struct WhiteboardView: View {
             Button("Cancel", role: .cancel) { embedURLInput = "" }
         } message: {
             Text("URL of a Google Doc or Sheet. Requires being connected to Google under “Integrations” in Settings.")
+        }
+        .sheet(isPresented: $showFramePicker) {
+            FrameReferencePickerSheet(
+                groups: model.availableFramesToReference(),
+                onCancel: { showFramePicker = false },
+                onSelect: { sourceWhiteboardID, sourceFrameID in
+                    showFramePicker = false
+                    model.addFrameReference(sourceWhiteboardID: sourceWhiteboardID, sourceFrameID: sourceFrameID)
+                    model.focusCanvasIfKey()
+                }
+            )
+        }
+    }
+
+    private func jumpToSource(whiteboardID: UUID, frameID: UUID) {
+        onRevealWhiteboard?(whiteboardID)
+        DispatchQueue.main.async {
+            WhiteboardReferenceSync.postFocusFrame(whiteboardID: whiteboardID, frameID: frameID)
         }
     }
 
@@ -1455,15 +2188,24 @@ struct WhiteboardView: View {
     private var toolbar: some View {
         HStack(spacing: 10) {
             ForEach(NodeShape.paletteCases) { shape in
-                Button { paletteShape = shape } label: {
+                Button {
+                    model.cancelStickyPlacement()
+                    paletteOpenedByHotkey = false
+                    paletteShape = shape
+                } label: {
                     Label(shape.title, systemImage: shape.systemImage)
+                        .foregroundStyle(shape == .stickyNote && model.isPlacingStickyNote ? Color.accentColor : .primary)
                 }
-                .help("Add \(shape.title) – choose color")
+                .help(shape == .stickyNote
+                      ? "Add Sticky Note – choose color (or press N on empty canvas)"
+                      : "Add \(shape.title) – choose color")
             }
             Button { importImage() } label: { Label("Image", systemImage: "photo") }
                 .help("Insert image (or paste from the clipboard with ⌘V)")
             Button { model.addFrame() } label: { Label("Frame", systemImage: "rectangle.dashed") }
                 .help("Add frame (title + container)")
+            Button { showFramePicker = true } label: { Label("Link Frame", systemImage: "link.badge.plus") }
+                .help("Frame aus anderem Whiteboard einbinden")
             Button { showEmbedPrompt = true } label: { Label("Google Doc", systemImage: "doc.richtext") }
                 .help("Embed Google Doc/Sheet")
 
@@ -1591,8 +2333,17 @@ struct WhiteboardView: View {
         .background(.ultraThinMaterial)
         .popover(item: $paletteShape, arrowEdge: .bottom) { shape in
             ShapePalettePopover(shape: shape) { hex in
-                model.addNode(shape, colorHex: hex)
+                let fromHotkey = paletteOpenedByHotkey
+                paletteOpenedByHotkey = false
                 paletteShape = nil
+                if shape == .stickyNote {
+                    model.selectStickyColor(hex, enterPlacementMode: fromHotkey)
+                } else {
+                    model.addNode(shape, colorHex: hex)
+                }
+                if model.editingNodeID == nil {
+                    model.focusCanvasIfKey()
+                }
             }
         }
     }
@@ -1600,8 +2351,16 @@ struct WhiteboardView: View {
     // MARK: - Canvas
 
     private var canvas: some View {
-        DiagramScrollView(model: model, noteColorHex: note.colorHex, fontSize: baseFontSize,
-                          onRequestNodeColor: { colorTarget = .nodes })
+        DiagramScrollView(
+            model: model,
+            noteColorHex: note.colorHex,
+            fontSize: baseFontSize,
+            onRequestNodeColor: { colorTarget = .nodes },
+            onJumpToSource: { whiteboardID, frameID in
+                jumpToSource(whiteboardID: whiteboardID, frameID: frameID)
+            }
+        )
+            .overlay(alignment: .top) { placementHintOverlay }
             .overlay(alignment: .bottomTrailing) { minimapOverlay }
             .background(clipboardShortcuts)
             .focusable()
@@ -1664,6 +2423,21 @@ struct WhiteboardView: View {
     }
 
     @ViewBuilder
+    private var placementHintOverlay: some View {
+        if model.isPlacingStickyNote {
+            Text("Click anywhere to place sticky note · Esc to cancel")
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                .padding(.top, 10)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
     private var minimapOverlay: some View {
         if let content = model.contentBounds(), model.visibleRect.width > 0 {
             let visible = model.visibleRect
@@ -1708,6 +2482,7 @@ private struct DiagramScrollView: NSViewRepresentable {
     let noteColorHex: String
     let fontSize: CGFloat
     var onRequestNodeColor: () -> Void
+    var onJumpToSource: (UUID, UUID) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(model: model) }
 
@@ -1726,6 +2501,7 @@ private struct DiagramScrollView: NSViewRepresentable {
         canvas.model = model
         let request = onRequestNodeColor
         canvas.requestColor = { request() }
+        canvas.onJumpToSource = onJumpToSource
         canvas.frame = CGRect(origin: .zero, size: model.documentSize)
         scrollView.documentView = canvas
 
@@ -1752,12 +2528,17 @@ private struct DiagramScrollView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         guard let canvas = nsView.documentView as? DiagramCanvasView else { return }
+        canvas.onJumpToSource = onJumpToSource
         // Grow (or shrink) the canvas to the content-driven document size.
         let size = model.documentSize
         if canvas.frame.size != size {
             canvas.frame = CGRect(origin: .zero, size: size)
         }
         canvas.update(rootView: content)
+        if context.coordinator.lastPlacingStickyNote != model.isPlacingStickyNote {
+            context.coordinator.lastPlacingStickyNote = model.isPlacingStickyNote
+            nsView.window?.invalidateCursorRects(for: canvas)
+        }
     }
 
     private var content: DiagramContent {
@@ -1768,6 +2549,7 @@ private struct DiagramScrollView: NSViewRepresentable {
     final class Coordinator: NSObject {
         let model: WhiteboardModel
         weak var scrollView: NSScrollView?
+        var lastPlacingStickyNote = false
         init(model: WhiteboardModel) { self.model = model }
 
         deinit { NotificationCenter.default.removeObserver(self) }
@@ -1843,6 +2625,7 @@ final class ZoomingScrollView: NSScrollView {
 final class DiagramCanvasView: NSView, NSMenuItemValidation {
     weak var model: WhiteboardModel?
     var requestColor: (() -> Void)?
+    var onJumpToSource: ((UUID, UUID) -> Void)?
     /// Hook for displaying a node's context menu; overridable in tests.
     var presentContextMenu: (NSMenu, CGPoint, NSView) -> Void = { menu, point, view in
         menu.popUp(positioning: nil, at: point, in: view)
@@ -1883,6 +2666,13 @@ final class DiagramCanvasView: NSView, NSMenuItemValidation {
     override func layout() { super.layout(); hosting.frame = bounds }
     fileprivate func update(rootView: DiagramContent) { hosting.rootView = rootView }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if model?.isPlacingStickyNote == true {
+            addCursorRect(visibleRect, cursor: .crosshair)
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if let noteWindow = window as? NoteWindow {
@@ -1913,6 +2703,11 @@ final class DiagramCanvasView: NSView, NSMenuItemValidation {
     override func keyDown(with event: NSEvent) {
         guard let model else { super.keyDown(with: event); return }
         switch event.keyCode {
+        case 53: // Escape → cancel sticky note placement
+            if model.isPlacingStickyNote {
+                model.cancelStickyPlacement()
+                return
+            }
         case 48: // Tab → duplicate the single selected figure to the right
             if let id = model.singleNode {
                 model.duplicate(id)
@@ -1924,6 +2719,11 @@ final class DiagramCanvasView: NSView, NSMenuItemValidation {
         default:
             break
         }
+        // Pressing `n` on an empty selection triggers sticky note placement.
+        if isStickyHotkey(event), !model.hasSelection, model.editingNodeID == nil, model.interactingNodeID == nil {
+            model.triggerStickyHotkey()
+            return
+        }
         // Typing on a single selected (not-yet-editing) figure starts editing,
         // replacing any existing text with the typed character.
         if model.editingNodeID == nil, let id = model.singleNode,
@@ -1932,6 +2732,11 @@ final class DiagramCanvasView: NSView, NSMenuItemValidation {
             return
         }
         super.keyDown(with: event)
+    }
+
+    private func isStickyHotkey(_ event: NSEvent) -> Bool {
+        event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+            && event.charactersIgnoringModifiers?.lowercased() == "n"
     }
 
     private func isTextInput(_ event: NSEvent) -> Bool {
@@ -1984,6 +2789,12 @@ final class DiagramCanvasView: NSView, NSMenuItemValidation {
 
         let shift = event.modifierFlags.contains(.shift)
         let command = event.modifierFlags.contains(.command)
+
+        if model.isPlacingStickyNote, !shift, !command {
+            model.placeStickyNote(at: p)
+            mode = .none
+            return
+        }
 
         if event.clickCount >= 2, !shift, !command, let id = model.hitTestNode(at: p) {
             if model.diagram.node(id)?.isEmbed == true { model.beginInteracting(id) }
@@ -2114,6 +2925,15 @@ final class DiagramCanvasView: NSView, NSMenuItemValidation {
         model.syncFromScrollView()
     }
 
+    private final class JumpTarget: NSObject {
+        let whiteboardID: UUID
+        let frameID: UUID
+        init(whiteboardID: UUID, frameID: UUID) {
+            self.whiteboardID = whiteboardID
+            self.frameID = frameID
+        }
+    }
+
     private func showContextMenu(for id: UUID, at point: CGPoint) {
         guard let model else { return }
         let menu = NSMenu()
@@ -2122,6 +2942,58 @@ final class DiagramCanvasView: NSView, NSMenuItemValidation {
         let color = NSMenuItem(title: String(localized: "Color…"), action: #selector(ctxColor), keyEquivalent: "")
         color.target = self; color.representedObject = id
         menu.addItem(edit); menu.addItem(color)
+
+        if let refInfo = model.referenceIndex.byFrameID[id] {
+            menu.addItem(.separator())
+            let jump = NSMenuItem(title: "Zur Quelle springen", action: #selector(ctxJumpToSource), keyEquivalent: "")
+            jump.target = self
+            jump.representedObject = JumpTarget(
+                whiteboardID: refInfo.reference.sourceWhiteboardID,
+                frameID: refInfo.reference.sourceFrameID
+            )
+            menu.addItem(jump)
+
+            let copyRef = NSMenuItem(title: "Als Referenz kopieren", action: #selector(ctxCopyFrameReference), keyEquivalent: "")
+            copyRef.target = self; copyRef.representedObject = id
+            menu.addItem(copyRef)
+
+            let detach = NSMenuItem(title: "Entkoppeln (lokale Kopie)", action: #selector(ctxDetachFrameReference), keyEquivalent: "")
+            detach.target = self; detach.representedObject = id
+            menu.addItem(detach)
+
+            menu.addItem(.separator())
+            let removeRef = NSMenuItem(title: "Referenz entfernen", action: #selector(ctxDelete), keyEquivalent: "")
+            removeRef.target = self; removeRef.representedObject = id
+            menu.addItem(removeRef)
+            presentContextMenu(menu, point, self)
+            return
+        }
+
+        if model.diagram.node(id)?.isFrame == true {
+            menu.addItem(.separator())
+            if let refInfo = model.referenceIndex.reference(forNode: id) {
+                let jump = NSMenuItem(title: "Zur Quelle springen", action: #selector(ctxJumpToSource), keyEquivalent: "")
+                jump.target = self
+                jump.representedObject = JumpTarget(
+                    whiteboardID: refInfo.reference.sourceWhiteboardID,
+                    frameID: id
+                )
+                menu.addItem(jump)
+            }
+            let copyRef = NSMenuItem(title: "Als Referenz kopieren", action: #selector(ctxCopyFrameReference), keyEquivalent: "")
+            copyRef.target = self; copyRef.representedObject = id
+            menu.addItem(copyRef)
+        } else if let refInfo = model.referenceIndex.reference(forNode: id) {
+            menu.addItem(.separator())
+            let jump = NSMenuItem(title: "Zur Quelle springen", action: #selector(ctxJumpToSource), keyEquivalent: "")
+            jump.target = self
+            jump.representedObject = JumpTarget(
+                whiteboardID: refInfo.reference.sourceWhiteboardID,
+                frameID: refInfo.reference.sourceFrameID
+            )
+            menu.addItem(jump)
+        }
+
         menu.addItem(.separator())
         if model.canGroup {
             let group = NSMenuItem(title: String(localized: "Group selection"), action: #selector(ctxGroup), keyEquivalent: "")
@@ -2143,6 +3015,21 @@ final class DiagramCanvasView: NSView, NSMenuItemValidation {
     }
     @objc private func ctxColor(_ sender: NSMenuItem) {
         requestColor?()
+    }
+    @objc private func ctxJumpToSource(_ sender: NSMenuItem) {
+        if let target = sender.representedObject as? JumpTarget {
+            onJumpToSource?(target.whiteboardID, target.frameID)
+        }
+    }
+    @objc private func ctxCopyFrameReference(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID {
+            model?.copyFrameReference(id)
+        }
+    }
+    @objc private func ctxDetachFrameReference(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID {
+            model?.detachFrameReference(id)
+        }
     }
     @objc private func ctxDelete(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? UUID {
@@ -2168,8 +3055,8 @@ private struct DiagramContent: View {
         ZStack(alignment: .topLeading) {
             Color(hex: noteColorHex)
                 .frame(width: model.documentSize.width, height: model.documentSize.height)
-            // Frames render behind everything they contain.
-            ForEach(model.diagram.nodes.filter(\.isFrame)) { node in frameVisual(node) }
+            // Frames render behind regular elements, ordered outer-to-inner.
+            ForEach(model.diagram.orderedFrames) { node in frameVisual(node) }
             edgesLayer
             ForEach(model.diagram.nodes.filter { !$0.isFrame }) { node in nodeVisual(node) }
             groupOutlinesLayer
@@ -2278,12 +3165,31 @@ private struct DiagramContent: View {
                 .padding(.horizontal, 8)
                 .padding(.top, 5)
             } else {
-                Text(node.text.isEmpty ? "Frame" : node.text)
-                    .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(node.text.isEmpty ? titleColor.opacity(0.4) : titleColor)
-                    .lineLimit(1)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 7)
+                HStack(spacing: 6) {
+                    Text(node.text.isEmpty ? "Frame" : node.text)
+                        .font(.system(size: fontSize, weight: .semibold))
+                        .foregroundStyle(node.text.isEmpty ? titleColor.opacity(0.4) : titleColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    if let refInfo = model.referenceIndex.byFrameID[node.id] {
+                        HStack(spacing: 3) {
+                            Image(systemName: "link")
+                                .font(.system(size: max(9, fontSize * 0.7), weight: .semibold))
+                            Text(refInfo.sourceWhiteboardTitle)
+                                .font(.system(size: max(10, fontSize * 0.75), weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .foregroundStyle(titleColor.opacity(0.75))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(titleColor.opacity(0.08), in: Capsule())
+                        .frame(maxWidth: max(60, node.width * 0.45), alignment: .trailing)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 7)
             }
         }
         .frame(width: node.width, height: node.height, alignment: .topLeading)
@@ -2302,6 +3208,15 @@ private struct DiagramContent: View {
             ? Color(hex: node.colorHex)
             : NoteColor.textColor(forHex: node.colorHex)
 
+        let textPadding: CGFloat = node.nodeShape == .stickyNote ? 10 : 4
+        let resolvedFontSize = node.nodeShape == .stickyNote
+            ? StickyNoteTextSizing.fontSize(
+                for: node.text,
+                in: CGSize(width: node.width, height: node.height),
+                baseFontSize: fontSize
+            )
+            : fontSize
+
         ZStack {
             if node.isEmbed {
                 embedBackground(node)
@@ -2315,24 +3230,30 @@ private struct DiagramContent: View {
                             get: { model.diagram.node(node.id)?.text ?? "" },
                             set: { model.setText(node.id, $0) }
                         ),
-                        fontSize: fontSize,
+                        fontSize: resolvedFontSize,
                         textColor: NSColor(textColor),
                         onCommit: { model.endEditing() }
                     )
-                    .padding(3)
+                    .padding(node.nodeShape == .stickyNote ? 8 : 3)
                 } else {
                     Text(node.text.isEmpty ? "…" : node.text)
-                        .font(.system(size: fontSize))
+                        .font(.system(size: resolvedFontSize))
                         .foregroundStyle(node.text.isEmpty ? textColor.opacity(0.4) : textColor)
                         .multilineTextAlignment(.center)
-                        .padding(4)
+                        .minimumScaleFactor(node.nodeShape == .stickyNote ? 0.85 : 1)
+                        .padding(textPadding)
                 }
             }
         }
         .frame(width: node.width, height: node.height)
         .overlay {
             if selected {
-                RoundedRectangle(cornerRadius: node.nodeShape == .ellipse ? node.height / 2 : 8, style: .continuous)
+                let radius: CGFloat = switch node.nodeShape {
+                case .ellipse: node.height / 2
+                case .stickyNote: 2
+                case .rectangle, .text, .frame: 8
+                }
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .stroke(Color.accentColor, lineWidth: 1.5)
             }
         }
@@ -2448,6 +3369,17 @@ private struct DiagramContent: View {
             Ellipse()
                 .fill(Color(hex: node.colorHex))
                 .overlay(Ellipse().stroke(borderColor, lineWidth: borderWidth))
+        case .stickyNote:
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(Color(hex: node.colorHex))
+                .shadow(color: Color.black.opacity(0.18), radius: 5, x: 0, y: 3)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .stroke(
+                            borderWidth > 0 ? borderColor : Color.black.opacity(0.08),
+                            lineWidth: borderWidth > 0 ? borderWidth : 0.75
+                        )
+                )
         case .text:
             // Text tiles are borderless unless a border is explicitly set.
             if let hex = node.borderColorHex, borderWidth > 0 {
@@ -2520,7 +3452,10 @@ private struct NodeTextEditor: NSViewRepresentable {
     func updateNSView(_ view: NodeTextView, context: Context) {
         view.onCommit = onCommit
         context.coordinator.parent = self
-        view.font = .systemFont(ofSize: fontSize)
+        if view.font?.pointSize != fontSize {
+            view.font = .systemFont(ofSize: fontSize)
+            view.needsLayout = true
+        }
         view.textColor = textColor
         if view.string != text { view.string = text }
     }
@@ -2611,7 +3546,8 @@ private struct MinimapView: View {
                     height: rect.height * scale
                 )
             }
-            for node in nodes {
+            let orderedNodes = Diagram(nodes: nodes).orderedFrames + nodes.filter { !$0.isFrame }
+            for node in orderedNodes {
                 let r = mapped(node.frame)
                 switch node.nodeShape {
                 case .ellipse:
@@ -2620,6 +3556,10 @@ private struct MinimapView: View {
                     context.stroke(p, with: .color(.black.opacity(0.2)), lineWidth: 0.5)
                 case .rectangle, .frame:
                     let p = Path(roundedRect: r, cornerRadius: 1)
+                    context.fill(p, with: .color(Color(hex: node.colorHex)))
+                    context.stroke(p, with: .color(.black.opacity(0.2)), lineWidth: 0.5)
+                case .stickyNote:
+                    let p = Path(r)
                     context.fill(p, with: .color(Color(hex: node.colorHex)))
                     context.stroke(p, with: .color(.black.opacity(0.2)), lineWidth: 0.5)
                 case .text:
@@ -2696,6 +3636,12 @@ private struct ShapePalettePopover: View {
                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(border))
             case .ellipse:
                 Ellipse().fill(Color(hex: hex)).overlay(Ellipse().stroke(border))
+            case .stickyNote:
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(Color(hex: hex))
+                    .overlay(RoundedRectangle(cornerRadius: 2, style: .continuous).stroke(Color.black.opacity(0.12), lineWidth: 0.75))
+                    .shadow(color: .black.opacity(0.16), radius: 2, x: 0, y: 1.5)
+                    .frame(width: 32, height: 32)
             case .text:
                 Text("Aa").font(.headline).foregroundStyle(Color(hex: hex))
             }

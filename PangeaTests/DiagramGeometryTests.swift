@@ -24,6 +24,11 @@ final class DiagramGeometryTests: XCTestCase {
         assertPoint(p, 50, 50)
     }
 
+    func testStickyNoteBorderRight() {
+        let p = DiagramGeometry.borderPoint(of: rect, shape: .stickyNote, towards: CGPoint(x: 200, y: 25))
+        assertPoint(p, 100, 25)
+    }
+
     func testEllipseBorderRight() {
         let p = DiagramGeometry.borderPoint(of: rect, shape: .ellipse, towards: CGPoint(x: 200, y: 25))
         assertPoint(p, 100, 25)

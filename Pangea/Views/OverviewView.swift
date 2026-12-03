@@ -343,13 +343,11 @@ struct OverviewView: View {
         let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard note.title != trimmed else { return }
         note.title = trimmed
-        let diagram = DiagramStore.decode(note.diagramData)
-        let summary = DiagramText.describe(diagram, title: note.whiteboardTitle)
-        if note.content != summary {
-            note.content = summary
-        }
+        let resolved = WhiteboardReferenceSync.resolveDiagram(for: note, in: modelContext)
+        WhiteboardReferenceSync.syncContentSummary(for: note, resolvedDiagram: resolved.diagram)
         note.updatedAt = Date()
         try? modelContext.save()
+        WhiteboardReferenceSync.postDidChange(whiteboardID: note.id, senderID: UUID())
         actions.contentChanged(note)
     }
 
@@ -370,6 +368,7 @@ struct OverviewView: View {
                 onPinToggled: { actions.pinToggled(note.id) },
                 onHide: { actions.hide(note.id) },
                 onOpenAssistant: { actions.openAssistant(note, detailController) },
+                onRevealWhiteboard: { targetID in selectionID = targetID },
                 richController: detailController
             )
             .id(note.id)

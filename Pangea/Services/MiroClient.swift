@@ -227,8 +227,8 @@ struct MiroClient {
             }
         }
 
-        // 1. Real Miro frames; remember each frame's id + document top-left.
-        for node in diagram.nodes where node.isFrame {
+        // 1. Real Miro frames (outermost before inner); remember each frame's id + document top-left.
+        for node in diagram.orderedFrames {
             if progress.nodeMap[node.id] != nil { continue }
             let miroID = try await createFrame(node, offset: offset, board: boardID)
             progress.nodeMap[node.id] = miroID
@@ -250,6 +250,8 @@ struct MiroClient {
                     progress.nodeMap[node.id] = try await create(shape, board: boardID, endpoint: "shapes")
                 case .text(let text):
                     progress.nodeMap[node.id] = try await create(text, board: boardID, endpoint: "texts")
+                case .stickyNote(let stickyNote):
+                    progress.nodeMap[node.id] = try await create(stickyNote, board: boardID, endpoint: "sticky_notes")
                 }
             }
             await onProgress?(progress)
@@ -340,6 +342,7 @@ struct MiroClient {
             switch MiroExport.item(for: fallback, offset: offset, parent: parent) {
             case .shape(let shape): return try await create(shape, board: board, endpoint: "shapes")
             case .text(let text): return try await create(text, board: board, endpoint: "texts")
+            case .stickyNote(let stickyNote): return try await create(stickyNote, board: board, endpoint: "sticky_notes")
             }
         }
     }

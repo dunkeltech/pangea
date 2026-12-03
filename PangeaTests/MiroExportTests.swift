@@ -40,6 +40,111 @@ final class MiroExportTests: XCTestCase {
         XCTAssertEqual(t.geometry.width, 140)
     }
 
+    func testStickyNoteMapsToStickyNoteItemAndMapsColors() {
+        let square = DiagramNode(shape: NodeShape.stickyNote.rawValue, x: 10, y: 20, width: 160, height: 160, text: "Line 1\nLine 2", colorHex: "#FDE68A")
+        guard case .stickyNote(let s) = MiroExport.item(for: square, offset: .zero) else { return XCTFail() }
+        XCTAssertEqual(s.data.shape, "square")
+        XCTAssertEqual(s.data.content, "Line 1<br>Line 2")
+        XCTAssertEqual(s.style.fillColor, "light_yellow")
+        XCTAssertEqual(s.style.textAlign, "center")
+        XCTAssertEqual(s.style.textAlignVertical, "middle")
+        XCTAssertEqual(s.position.x, 90)
+        XCTAssertEqual(s.position.y, 100)
+        XCTAssertEqual(s.position.origin, "center")
+        XCTAssertEqual(s.geometry.width, 160)
+
+        let wide = DiagramNode(shape: NodeShape.stickyNote.rawValue, x: 0, y: 0, width: 240, height: 120, text: "Wide", colorHex: "#93C5FD")
+        guard case .stickyNote(let w) = MiroExport.item(for: wide, offset: .zero) else { return XCTFail() }
+        XCTAssertEqual(w.data.shape, "rectangle")
+        XCTAssertEqual(w.style.fillColor, "light_blue")
+
+        XCTAssertEqual(MiroExport.miroStickyColor(forHex: "#111827"), "black")
+        XCTAssertEqual(MiroExport.miroStickyColor(forHex: "#FF8800"), "orange")
+    }
+
+    func testStickyNoteExportsToStickyNotesEndpoint() async throws {
+        let frame = DiagramNode(shape: NodeShape.frame.rawValue, x: 100, y: 100, width: 400, height: 300, text: "Board", colorHex: "#F2F2F7")
+        var sticky = DiagramNode(shape: NodeShape.stickyNote.rawValue, x: 140, y: 140, width: 160, height: 160, text: "Note", colorHex: "#86EFAC")
+        sticky.frameID = frame.id
+        let diagram = Diagram(nodes: [frame, sticky], edges: [])
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockMiroURLProtocol.self]
+        let client = MiroClient(token: { "test-token" }, session: URLSession(configuration: config))
+
+        let pathsLock = OSAllocatedUnfairLock<[String]>(initialState: [])
+        MockMiroURLProtocol.setHandler { request in
+            let path = request.url!.path
+            pathsLock.withLock { $0.append(path) }
+            if path.hasSuffix("/frames") {
+                return (201, "application/json", Data("{\"id\":\"miro-frame\"}".utf8))
+            }
+            if path.hasSuffix("/sticky_notes") {
+                return (201, "application/json", Data("{\"id\":\"miro-sticky\"}".utf8))
+            }
+            return (500, "application/json", Data("{\"message\":\"Unexpected \(path)\"}".utf8))
+        }
+
+        try await client.exportDiagram(diagram, toBoard: "board1")
+        let paths = pathsLock.withLock { $0 }
+        XCTAssertEqual(paths.count, 2)
+        XCTAssertTrue(paths[0].hasSuffix("/frames"))
+        XCTAssertTrue(paths[1].hasSuffix("/sticky_notes"))
+    }
+
+    func testNestedFramesExportOuterFirstAndParentItemsToDirectFrame() async throws {
+        let outer = DiagramNode(shape: NodeShape.frame.rawValue, x: 100, y: 100, width: 600, height: 500, text: "Outer", colorHex: "#F2F2F7")
+        var inner = DiagramNode(shape: NodeShape.frame.rawValue, x: 200, y: 150, width: 300, height: 220, text: "Inner", colorHex: "#F2F2F7")
+        inner.frameID = outer.id
+        var child = DiagramNode(shape: NodeShape.rectangle.rawValue, x: 220, y: 170, width: 40, height: 20, text: "Inside", colorHex: "#FFFFFF")
+        child.frameID = inner.id
+        // Place inner before outer in nodes array to verify depth-ordered export.
+        let diagram = Diagram(nodes: [inner, child, outer], edges: [])
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockMiroURLProtocol.self]
+        let client = MiroClient(token: { "test-token" }, session: URLSession(configuration: config))
+
+        let recordedLock = OSAllocatedUnfairLock<[(path: String, bodyData: Data)]>(initialState: [])
+        MockMiroURLProtocol.setHandler { request in
+            let path = request.url!.path
+            let data = Self.readBody(from: request)
+            let count = recordedLock.withLock { list -> Int in
+                list.append((path: path, bodyData: data))
+                return list.count
+            }
+            if path.hasSuffix("/frames") {
+                let id = count == 1 ? "miro-outer" : "miro-inner"
+                return (201, "application/json", Data("{\"id\":\"\(id)\"}".utf8))
+            }
+            if path.hasSuffix("/shapes") {
+                return (201, "application/json", Data("{\"id\":\"miro-child\"}".utf8))
+            }
+            return (500, "application/json", Data("{\"message\":\"Unexpected \(path)\"}".utf8))
+        }
+
+        try await client.exportDiagram(diagram, toBoard: "board1")
+        let calls = recordedLock.withLock { $0 }
+        XCTAssertEqual(calls.count, 3)
+
+        let body0 = try XCTUnwrap(try JSONSerialization.jsonObject(with: calls[0].bodyData) as? [String: Any])
+        XCTAssertTrue(calls[0].path.hasSuffix("/frames"))
+        XCTAssertEqual((body0["data"] as? [String: Any])?["title"] as? String, "Outer")
+        XCTAssertNil(body0["parent"])
+
+        let body1 = try XCTUnwrap(try JSONSerialization.jsonObject(with: calls[1].bodyData) as? [String: Any])
+        XCTAssertTrue(calls[1].path.hasSuffix("/frames"))
+        XCTAssertEqual((body1["data"] as? [String: Any])?["title"] as? String, "Inner")
+        XCTAssertNil(body1["parent"])
+
+        let body2 = try XCTUnwrap(try JSONSerialization.jsonObject(with: calls[2].bodyData) as? [String: Any])
+        XCTAssertTrue(calls[2].path.hasSuffix("/shapes"))
+        XCTAssertEqual((body2["parent"] as? [String: Any])?["id"] as? String, "miro-inner")
+        let pos = body2["position"] as? [String: Any]
+        XCTAssertEqual(pos?["x"] as? Double, 40) // 240 - 200 (inner top-left)
+        XCTAssertEqual(pos?["y"] as? Double, 30) // 180 - 150
+    }
+
     func testCenterOffsetSubtracted() {
         guard case .shape(let s) = MiroExport.item(for: node(.rectangle), offset: CGVector(dx: 175, dy: 236)) else { return XCTFail() }
         XCTAssertEqual(s.position.x, 0)

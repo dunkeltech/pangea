@@ -25,6 +25,13 @@ extension Color {
 
     /// Parses a hex string into sRGB components in the 0...1 range.
     static func rgba(fromHex hex: String) -> (r: Double, g: Double, b: Double, a: Double) {
+        NoteColor.rgba(fromHex: hex)
+    }
+}
+
+enum NoteColor {
+    /// Parses a `#RRGGBB` or `#RRGGBBAA` hex string into sRGB components in 0...1.
+    static func rgba(fromHex hex: String) -> (r: Double, g: Double, b: Double, a: Double) {
         var s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("#") { s.removeFirst() }
         var value: UInt64 = 0
@@ -44,12 +51,10 @@ extension Color {
             return (1, 1, 1, 1)
         }
     }
-}
 
-enum NoteColor {
     /// Relative luminance (WCAG-style) of a hex colour, 0 (black) ... 1 (white).
     static func luminance(ofHex hex: String) -> Double {
-        let (r, g, b, _) = Color.rgba(fromHex: hex)
+        let (r, g, b, _) = rgba(fromHex: hex)
         func lin(_ c: Double) -> Double {
             c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
         }

@@ -144,6 +144,9 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             onOpenWhiteboardAssistant: { [weak self] context, insertNode in
                 self?.onOpenWhiteboardAssistant?(note, context, insertNode)
             },
+            onRevealWhiteboard: { [weak self] targetID in
+                self?.reveal(noteID: targetID)
+            },
             richController: controller
         )
         .modelContainer(modelContainer)
@@ -189,6 +192,14 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             windows[id] = nil
         }
         if let note = notes[id] {
+            if note.noteKind == .whiteboard {
+                WhiteboardReferenceSync.detachReferences(
+                    toSourceWhiteboard: id,
+                    frameIDs: nil,
+                    in: modelContext,
+                    senderID: UUID()
+                )
+            }
             modelContext.delete(note)
             try? modelContext.save()
         }

@@ -28,7 +28,7 @@ enum DiagramGeometry {
             guard denom > 0 else { return c }
             let t = 1 / denom.squareRoot()
             return CGPoint(x: c.x + dx * t, y: c.y + dy * t)
-        case .rectangle, .text, .frame:
+        case .rectangle, .stickyNote, .text, .frame:
             let scaleX = dx == 0 ? CGFloat.greatestFiniteMagnitude : halfW / abs(dx)
             let scaleY = dy == 0 ? CGFloat.greatestFiniteMagnitude : halfH / abs(dy)
             let t = min(scaleX, scaleY)

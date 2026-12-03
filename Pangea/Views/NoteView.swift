@@ -23,6 +23,8 @@ struct NoteView: View {
     /// Opens the KI research assistant for a whiteboard, with a diagram-text
     /// context provider and a handler to insert an answer as a node.
     var onOpenWhiteboardAssistant: ((_ context: @escaping () -> String, _ onInsertNode: @escaping (String) -> Void) -> Void)? = nil
+    /// Reveals/selects another whiteboard (e.g. "Jump to source" on a linked frame).
+    var onRevealWhiteboard: ((UUID) -> Void)? = nil
     /// Owned by the window manager so the assistant can insert text back.
     let richController: RichTextController
 
@@ -57,7 +59,12 @@ struct NoteView: View {
                 .fill(Color(hex: note.colorHex))
 
             if isWhiteboard {
-                WhiteboardView(note: note, onContentChanged: onContentChanged, onOpenAssistant: onOpenWhiteboardAssistant)
+                WhiteboardView(
+                    note: note,
+                    onContentChanged: onContentChanged,
+                    onOpenAssistant: onOpenWhiteboardAssistant,
+                    onRevealWhiteboard: onRevealWhiteboard
+                )
             } else if showMarkdownPreview {
                 GeometryReader { geo in
                     ScrollView([.vertical, .horizontal]) {

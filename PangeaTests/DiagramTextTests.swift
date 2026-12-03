@@ -75,4 +75,27 @@ final class DiagramTextTests: XCTestCase {
         let text = DiagramText.describe(Diagram(nodes: [a], edges: []), title: "Backend")
         XCTAssertTrue(text.hasPrefix("Whiteboard “Backend” with 1 element"))
     }
+
+    func testStickyNoteDescribedAsStickyNote() {
+        let sticky = node(.stickyNote, "Action item")
+        let text = DiagramText.describe(Diagram(nodes: [sticky], edges: []))
+        XCTAssertTrue(text.contains("“Action item” (sticky note)"))
+    }
+
+    func testNestedFramesAndFrameEdges() {
+        let outer = node(.frame, "System")
+        var inner = node(.frame, "Auth")
+        inner.frameID = outer.id
+        var leaf = node(.rectangle, "JWT")
+        leaf.frameID = inner.id
+        let peer = node(.rectangle, "Client")
+        let edge = DiagramEdge(from: peer.id, to: inner.id, hasArrow: true)
+
+        // Put inner before outer in nodes array to verify depth-ordered output.
+        let text = DiagramText.describe(Diagram(nodes: [inner, leaf, outer, peer], edges: [edge]))
+        XCTAssertTrue(text.contains("“System” contains: “Auth” (frame)"))
+        XCTAssertTrue(text.contains("“Auth” (in frame “System”) contains: “JWT”"))
+        XCTAssertTrue(text.contains("“JWT” (rectangle) — in frame “Auth”"))
+        XCTAssertTrue(text.contains("“Client” → “Auth”"))
+    }
 }

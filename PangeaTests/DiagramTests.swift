@@ -74,6 +74,19 @@ final class DiagramTests: XCTestCase {
         let node = DiagramNode(shape: NodeShape.rectangle.rawValue, x: 0, y: 0, width: 10, height: 10, text: "", colorHex: "#FFFFFF")
         XCTAssertNil(node.borderColorHex)
         XCTAssertEqual(node.resolvedBorderWidth, 1)
+
+        let sticky = DiagramNode(shape: NodeShape.stickyNote.rawValue, x: 0, y: 0, width: 160, height: 160, text: "Idea", colorHex: "#FDE68A")
+        XCTAssertEqual(sticky.nodeShape, .stickyNote)
+        XCTAssertEqual(sticky.resolvedBorderWidth, 0)
+        XCTAssertTrue(NodeShape.paletteCases.contains(.stickyNote))
+    }
+
+    func testStickyNoteRoundTrip() {
+        var sticky = DiagramNode(shape: NodeShape.stickyNote.rawValue, x: 50, y: 80, width: 160, height: 160, text: "Note", colorHex: "#FDE68A")
+        sticky.borderWidth = 2
+        let decoded = DiagramStore.decode(DiagramStore.encode(Diagram(nodes: [sticky], edges: [])))
+        XCTAssertEqual(decoded.nodes.first?.nodeShape, .stickyNote)
+        XCTAssertEqual(decoded.nodes.first?.resolvedBorderWidth, 2)
     }
 
     func testImageNodeRoundTrip() {
@@ -126,5 +139,84 @@ final class DiagramTests: XCTestCase {
         let node = DiagramNode(shape: NodeShape.rectangle.rawValue, x: 10, y: 20, width: 100, height: 40, text: "", colorHex: "#FFFFFF")
         XCTAssertEqual(node.center, CGPoint(x: 60, y: 40))
         XCTAssertEqual(node.frame, CGRect(x: 10, y: 20, width: 100, height: 40))
+    }
+
+    func testNestedFrameRoundTripAndReferenceFrameIDBackwardsCompat() {
+        let outer = DiagramNode(shape: NodeShape.frame.rawValue, x: 0, y: 0, width: 500, height: 400, text: "Outer", colorHex: "#F2F2F7")
+        var inner = DiagramNode(shape: NodeShape.frame.rawValue, x: 40, y: 50, width: 300, height: 220, text: "Inner", colorHex: "#FFFFFF")
+        inner.frameID = outer.id
+        var leaf = DiagramNode(shape: NodeShape.rectangle.rawValue, x: 80, y: 90, width: 100, height: 50, text: "Leaf", colorHex: "#FFFFFF")
+        leaf.frameID = inner.id
+
+        let ref = DiagramFrameReference(
+            sourceWhiteboardID: UUID(),
+            sourceFrameID: UUID(),
+            x: 100,
+            y: 100,
+            frameID: outer.id
+        )
+        let diagram = Diagram(nodes: [inner, leaf, outer], edges: [], frameReferences: [ref])
+        let decoded = DiagramStore.decode(DiagramStore.encode(diagram))
+        XCTAssertEqual(decoded, diagram)
+        XCTAssertEqual(decoded.frameReferences.first?.frameID, outer.id)
+
+        let legacyRefJSON = Data("""
+        {"nodes":[],"edges":[],"frameReferences":[{"id":"00000000-0000-0000-0000-000000000001","sourceWhiteboardID":"00000000-0000-0000-0000-000000000002","sourceFrameID":"00000000-0000-0000-0000-000000000003","x":10,"y":20}]}
+        """.utf8)
+        let legacyDecoded = DiagramStore.decode(legacyRefJSON)
+        XCTAssertEqual(legacyDecoded.frameReferences.count, 1)
+        XCTAssertNil(legacyDecoded.frameReferences.first?.frameID)
+    }
+
+    func testHierarchyHelpersOrderingContainmentAndCycleSafety() {
+        let outer = DiagramNode(shape: NodeShape.frame.rawValue, x: 0, y: 0, width: 600, height: 500, text: "Outer", colorHex: "#F2F2F7")
+        var middle = DiagramNode(shape: NodeShape.frame.rawValue, x: 50, y: 50, width: 400, height: 350, text: "Middle", colorHex: "#F2F2F7")
+        middle.frameID = outer.id
+        var inner = DiagramNode(shape: NodeShape.frame.rawValue, x: 100, y: 100, width: 200, height: 150, text: "Inner", colorHex: "#F2F2F7")
+        inner.frameID = middle.id
+        var leaf = DiagramNode(shape: NodeShape.rectangle.rawValue, x: 120, y: 120, width: 80, height: 40, text: "Leaf", colorHex: "#FFFFFF")
+        leaf.frameID = inner.id
+
+        // Deliberately insert inner before outer to verify depth-based ordering.
+        let diagram = Diagram(nodes: [inner, leaf, middle, outer], edges: [])
+
+        XCTAssertEqual(diagram.frameDepth(of: outer.id), 0)
+        XCTAssertEqual(diagram.frameDepth(of: middle.id), 1)
+        XCTAssertEqual(diagram.frameDepth(of: inner.id), 2)
+        XCTAssertEqual(diagram.frameDepth(of: leaf.id), 3)
+        XCTAssertEqual(diagram.orderedFrames.map(\.id), [outer.id, middle.id, inner.id])
+        XCTAssertEqual(diagram.frameAncestors(of: leaf.id), [inner.id, middle.id, outer.id])
+        XCTAssertEqual(diagram.frameDescendants(of: outer.id), [middle.id, inner.id, leaf.id])
+        XCTAssertEqual(diagram.frameDescendants(of: middle.id), [inner.id, leaf.id])
+
+        // Point containment picks deepest frame.
+        XCTAssertEqual(diagram.frameContaining(point: CGPoint(x: 150, y: 150)), inner.id)
+        XCTAssertEqual(diagram.frameContaining(point: CGPoint(x: 70, y: 70)), middle.id)
+        XCTAssertEqual(diagram.frameContaining(point: CGPoint(x: 550, y: 450)), outer.id)
+
+        // Rect containment requires strict full enclosure and strictly larger frame.
+        XCTAssertEqual(diagram.frameContaining(rect: CGRect(x: 120, y: 120, width: 80, height: 60)), inner.id)
+        // Equal size to inner -> cannot nest inside inner, falls back to middle.
+        XCTAssertEqual(diagram.frameContaining(rect: inner.frame), middle.id)
+        // Partial overlap across inner edge -> middle encloses it, inner does not.
+        XCTAssertEqual(diagram.frameContaining(rect: CGRect(x: 80, y: 120, width: 150, height: 80)), middle.id)
+        // Larger than outer -> nil.
+        XCTAssertNil(diagram.frameContaining(rect: CGRect(x: -10, y: -10, width: 700, height: 600)))
+
+        // Surviving ancestor when removing middle.
+        XCTAssertEqual(diagram.survivingFrameAncestor(of: middle.id, removing: [middle.id]), outer.id)
+        XCTAssertNil(diagram.survivingFrameAncestor(of: middle.id, removing: [middle.id, outer.id]))
+
+        // Cycle safety: A -> B -> A must not infinite-loop.
+        let idA = UUID()
+        let idB = UUID()
+        var cycA = DiagramNode(id: idA, shape: NodeShape.frame.rawValue, x: 0, y: 0, width: 200, height: 200, text: "A", colorHex: "#FFFFFF")
+        var cycB = DiagramNode(id: idB, shape: NodeShape.frame.rawValue, x: 10, y: 10, width: 100, height: 100, text: "B", colorHex: "#FFFFFF")
+        cycA.frameID = idB
+        cycB.frameID = idA
+        let cyclic = Diagram(nodes: [cycA, cycB], edges: [])
+        XCTAssertEqual(cyclic.frameAncestors(of: idA), [idB])
+        XCTAssertEqual(cyclic.frameDescendants(of: idA), [idB])
+        XCTAssertEqual(cyclic.orderedFrames.count, 2)
     }
 }
